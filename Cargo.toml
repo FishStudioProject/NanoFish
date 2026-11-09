@@ -1,0 +1,25 @@
+[package]
+name = "nanofish"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "NanoFish — NovaVoice 的纯 DSP 计算引擎（C ABI / 零拷贝）"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "nanofish"
+# cdylib: 供 ColorfulVoice (C# P/Invoke) 与移动端加载
+# rlib:   供 Rust 集成测试 / 命令行工具复用
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rayon = "=1.10.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1

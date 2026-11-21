@@ -60,6 +60,9 @@ mf_player *mf_player_create(unsigned sample_rate, unsigned channels, unsigned bu
     cfg.sampleRate = sample_rate;
     cfg.dataCallback = mf_data_callback;
     cfg.pUserData = p;
+    // 手机端给足缓冲，避免欠载造成"鬼畜"/爆音
+    cfg.periodSizeInFrames = 1024;
+    cfg.periods = 4;
 
     ma_result rc = ma_device_init(NULL, &cfg, &p->device);
     if (rc != MA_SUCCESS) {
@@ -74,7 +77,7 @@ mf_player *mf_player_create(unsigned sample_rate, unsigned channels, unsigned bu
         p->is_null_backend = 1;
     }
 
-    ma_uint32 rb_frames = sample_rate * (buffer_ms ? buffer_ms : 500) / 1000;
+    ma_uint32 rb_frames = sample_rate * (buffer_ms ? buffer_ms : 1000) / 1000;
     if (ma_pcm_rb_init(ma_format_f32, channels, rb_frames, NULL, NULL, &p->rb) != MA_SUCCESS) {
         ma_device_uninit(&p->device);
         free(p);

@@ -418,6 +418,35 @@ fn apply_edges(buf: &mut [f32], fade: usize) {
     }
 }
 
+/// 解析 oto.ini 里的波形文件名：
+/// * 兼容 Windows 反斜杠（`wav\a.wav`）
+/// * 大小写不敏感（Windows 音源常见）
+/// * 子目录逐级匹配
+pub fn resolve_sample_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let normalized = name.trim().replace('\\', "/");
+    let direct = dir.join(&normalized);
+    if direct.is_file() {
+        return direct;
+    }
+    find_ignore_case(dir, &normalized).unwrap_or(direct)
+}
+
+fn find_ignore_case(dir: &std::path::Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut current = dir.to_path_buf();
+    for part in relative.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        let mut hit = None;
+        for entry in std::fs::read_dir(&current).ok()?.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if file_name == part || file_name.eq_ignore_ascii_case(part) {
+                hit = Some(entry.path());
+                break;
+            }
+        }
+        current = hit?;
+    }
+    Some(current)
+}
+
 /// 便捷入口：从目录加载音源文件，并让音素器解析别名。
 pub fn render_from_dir_with_voicebank(
     project: &UstProject,
@@ -428,7 +457,7 @@ pub fn render_from_dir_with_voicebank(
 ) -> RenderOutput {
     let dir: PathBuf = voice_dir.as_ref().to_path_buf();
     render_with_voicebank(project, bank, voicebank, opts, |name| {
-        let path = dir.join(name);
+        let path = resolve_sample_path(&dir, name);
         match crate::wav::Wav::load(&path) {
             Ok(w) => Some((w.samples, w.sample_rate)),
             Err(_) => None,
@@ -445,7 +474,7 @@ pub fn render_from_dir(
 ) -> RenderOutput {
     let dir: PathBuf = voice_dir.as_ref().to_path_buf();
     render(project, bank, opts, |name| {
-        let path = dir.join(name);
+        let path = resolve_sample_path(&dir, name);
         match crate::wav::Wav::load(&path) {
             Ok(w) => Some((w.samples, w.sample_rate)),
             Err(_) => None,
@@ -582,6 +611,22 @@ Envelope=0,5,35,0,100,100,0
         });
         // 120BPM 的一拍 0.5s + 240BPM 的一拍 0.25s = 0.75s
         assert_eq!(out.samples.len(), 36_000);
+    }
+
+    #[test]
+    fn resolves_case_and_subdir() {
+        let dir = std::env::temp_dir().join("nanofish-path-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Wav")).unwrap();
+        std::fs::write(dir.join("Wav/A.WAV"), b"x").unwrap();
+
+        // 反斜杠 + 大小写都与实际文件不一致
+        let p = resolve_sample_path(&dir, "wav\\a.wav");
+        assert!(p.is_file(), "{} 未解析到", p.display());
+
+        // 直接命中
+        let exact = resolve_sample_path(&dir, "Wav/A.WAV");
+        assert!(exact.is_file());
     }
 
     #[test]

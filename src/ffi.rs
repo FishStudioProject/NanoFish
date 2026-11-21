@@ -294,6 +294,21 @@ pub unsafe extern "C" fn nanofish_render_ust(
         Err(_) => crate::render::render_from_dir(&project, &bank, &voice_dir, &opts),
     };
 
+    // 记录统计与警告，宿主可展示（手机上没有日志，只能靠这个）
+    let summary = format!(
+        "渲染 {} 个音符，跳过 {} 个{}",
+        result.rendered_notes,
+        result.skipped_notes,
+        if result.warnings.is_empty() {
+            String::new()
+        } else {
+            format!("；警告 {} 条：{}", result.warnings.len(), result.warnings.join(" | "))
+        }
+    );
+    if let Ok(mut guard) = LAST_WARNINGS.lock() {
+        *guard = std::ffi::CString::new(summary).ok();
+    }
+
     let mut samples = result.samples;
     let buffer = NfAudioBuffer {
         data: samples.as_mut_ptr(),
@@ -401,6 +416,21 @@ pub unsafe extern "C" fn nanofish_voicebank_resolve(
 pub unsafe extern "C" fn nanofish_voicebank_free(vb: *mut crate::voicebank::Voicebank) {
     if !vb.is_null() {
         drop(Box::from_raw(vb));
+    }
+}
+
+/// 最近一次渲染的警告（宿主可读来展示）。
+static LAST_WARNINGS: std::sync::Mutex<Option<std::ffi::CString>> = std::sync::Mutex::new(None);
+
+/// 返回最近一次渲染的警告文本（UTF-8，空字符串表示没有警告）。指针归引擎所有。
+#[no_mangle]
+pub extern "C" fn nanofish_last_warnings() -> *const std::ffi::c_char {
+    match LAST_WARNINGS.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .map(|s| s.as_ptr())
+            .unwrap_or(std::ptr::null()),
+        Err(_) => std::ptr::null(),
     }
 }
 

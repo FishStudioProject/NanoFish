@@ -491,6 +491,61 @@ pub fn estimate_f0(input: &[f32], sr: u32) -> Option<f32> {
     estimate_f0_in(&input[..n], sr, min_lag, max_lag)
 }
 
+/// 颤音参数（由 UST `VBR` 映射而来）。
+#[derive(Debug, Clone, Copy)]
+pub struct VibratoParams {
+    /// 颤动频率（Hz），由 `1000 / period_ms` 得到。
+    pub rate_hz: f32,
+    /// 深度（音分）。
+    pub depth_cents: f32,
+    pub fade_in_ms: f32,
+    pub fade_out_ms: f32,
+    /// 起始相位（0..1）。
+    pub phase: f32,
+}
+
+/// 对已渲染的音频施加颤音：按调制后的速率重采样，输出长度不变。
+pub fn apply_vibrato(input: &[f32], sr: u32, p: &VibratoParams) -> Vec<f32> {
+    let n = input.len();
+    if n == 0 || p.depth_cents <= 0.0 || p.rate_hz <= 0.0 {
+        return input.to_vec();
+    }
+    let sr = sr.max(8_000) as f64;
+    let fade_in = (p.fade_in_ms.max(1.0) as f64 / 1000.0 * sr).max(1.0);
+    let fade_out = (p.fade_out_ms.max(1.0) as f64 / 1000.0 * sr).max(1.0);
+
+    let mut out = Vec::with_capacity(n);
+    let mut phase = (p.phase.fract() as f64) * std::f64::consts::TAU;
+    let step = std::f64::consts::TAU * p.rate_hz as f64 / sr;
+    let mut pos = 0.0f64;
+
+    for i in 0..n {
+        let t = i as f64;
+        let env = (t / fade_in).min(1.0) * (((n as f64 - t) / fade_out).min(1.0));
+        let cents = p.depth_cents as f64 * env * phase.sin();
+        let rate = 2f64.powf(cents / 1200.0);
+        out.push(sample_at(input, pos.min((n - 1) as f64)));
+        pos += rate;
+        phase += step;
+    }
+    out
+}
+
+/// 首尾各 `fade` 个采样做汉宁淡入淡出（用于呼吸等短片段）。
+pub fn apply_edge_fade(buf: &mut [f32], fade: usize) {
+    let fade = fade.min(buf.len() / 2);
+    if fade == 0 {
+        return;
+    }
+    let n = fade as f32;
+    for i in 0..fade {
+        let w = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / n).cos();
+        buf[i] *= w;
+        let j = buf.len() - 1 - i;
+        buf[j] *= w;
+    }
+}
+
 /// 两段音频在重叠区做等功率汉宁交叉淡化。
 ///
 /// 输出长度 = `a.len() + b.len() - fade`；`fade = 0` 时直接拼接。
@@ -602,6 +657,35 @@ mod tests {
             max_jump_smooth < max_jump_hard * 0.05,
             "hard={max_jump_hard} smooth={max_jump_smooth}"
         );
+    }
+
+    #[test]
+    fn vibrato_keeps_length_and_is_finite() {
+        let sr = 48_000;
+        let input = sine(220.0, sr, 0.5);
+        let params = VibratoParams {
+            rate_hz: 5.0,
+            depth_cents: 80.0,
+            fade_in_ms: 50.0,
+            fade_out_ms: 50.0,
+            phase: 0.0,
+        };
+        let out = apply_vibrato(&input, sr, &params);
+        assert_eq!(out.len(), input.len());
+        assert!(out.iter().all(|s| s.is_finite()));
+        let diff: f32 = out.iter().zip(input.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(diff > 1.0, "颤音没有改变波形: diff={diff}");
+    }
+
+    #[test]
+    fn vibrato_zero_depth_is_identity() {
+        let input = sine(220.0, 48_000, 0.2);
+        let out = apply_vibrato(
+            &input,
+            48_000,
+            &VibratoParams { rate_hz: 5.0, depth_cents: 0.0, fade_in_ms: 0.0, fade_out_ms: 0.0, phase: 0.0 },
+        );
+        assert_eq!(out, input);
     }
 
     #[test]

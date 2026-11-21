@@ -9,9 +9,13 @@
 pub mod audio;
 pub mod dsp;
 pub mod render;
+pub mod song;
+pub mod tempo;
 pub mod ffi;
 #[cfg(feature = "ai")]
 pub mod model;
+pub mod library;
+pub mod lyrics;
 pub mod oto;
 #[cfg(feature = "audio")]
 pub mod player;

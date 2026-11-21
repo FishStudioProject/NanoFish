@@ -286,7 +286,11 @@ pub unsafe extern "C" fn nanofish_render_ust(
         sample_rate,
         ..Default::default()
     };
-    let result = crate::render::render_from_dir(&project, &bank, &voice_dir, &opts);
+    // 有音源目录时走音素器（VCV/CVVC 组合别名），失败则退回精确匹配
+    let result = match crate::voicebank::Voicebank::open(&voice_dir) {
+        Ok(vb) => crate::render::render_from_dir_with_voicebank(&project, &bank, &vb, &voice_dir, &opts),
+        Err(_) => crate::render::render_from_dir(&project, &bank, &voice_dir, &opts),
+    };
 
     let mut samples = result.samples;
     let buffer = NfAudioBuffer {

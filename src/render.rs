@@ -25,6 +25,8 @@ pub struct RenderOptions {
     pub ticks_per_beat: u32,
     /// 音源采样的原始音高（MIDI），决定变调基准，默认 60 (C4)。
     pub origin_note: i32,
+    /// 休止处插入的呼吸音别名（如 `br` / `息`），None 表示不插。
+    pub breath_alias: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -33,6 +35,7 @@ impl Default for RenderOptions {
             sample_rate: 48_000,
             ticks_per_beat: 480,
             origin_note: 60,
+            breath_alias: None,
         }
     }
 }
@@ -49,15 +52,41 @@ pub struct RenderOutput {
 /// 音源加载回调：给定 oto.ini 里的波形文件名，返回 (单声道样本, 采样率)。
 pub type LoadSample<'a> = dyn FnMut(&str) -> Option<(Vec<f32>, u32)> + 'a;
 
-/// 渲染整首歌。
-pub fn render<F>(project: &UstProject, bank: &OtoBank, opts: &RenderOptions, mut load: F) -> RenderOutput
+/// 渲染整首歌（别名按歌词精确匹配）。
+pub fn render<F>(project: &UstProject, bank: &OtoBank, opts: &RenderOptions, load: F) -> RenderOutput
+where
+    F: FnMut(&str) -> Option<(Vec<f32>, u32)>,
+{
+    render_inner(project, bank, None, opts, load)
+}
+
+/// 渲染整首歌，别名交给音素器解析（支持 CV / VCV / CVVC）。
+pub fn render_with_voicebank<F>(
+    project: &UstProject,
+    bank: &OtoBank,
+    voicebank: &crate::voicebank::Voicebank,
+    opts: &RenderOptions,
+    load: F,
+) -> RenderOutput
+where
+    F: FnMut(&str) -> Option<(Vec<f32>, u32)>,
+{
+    render_inner(project, bank, Some(voicebank), opts, load)
+}
+
+fn render_inner<F>(
+    project: &UstProject,
+    bank: &OtoBank,
+    voicebank: Option<&crate::voicebank::Voicebank>,
+    opts: &RenderOptions,
+    mut load: F,
+) -> RenderOutput
 where
     F: FnMut(&str) -> Option<(Vec<f32>, u32)>,
 {
     let sr = opts.sample_rate.max(8_000);
-    let tempo = project.settings.tempo.max(1.0) as f64;
-    let samples_per_tick = sr as f64 * (60.0 / tempo) / opts.ticks_per_beat as f64;
-    let total_len = (project.duration_ticks() as f64 * samples_per_tick).ceil() as usize;
+    let tempo_map = crate::tempo::TempoMap::from_project(project, opts.ticks_per_beat);
+    let total_len = tempo_map.samples_at(project.duration_ticks(), sr).ceil() as usize;
 
     let mut out = RenderOutput {
         samples: vec![0.0; total_len],
@@ -68,14 +97,73 @@ where
     let mut cache: std::collections::HashMap<String, (Vec<f32>, u32)> =
         std::collections::HashMap::new();
 
+    let mut prev_lyric: Option<String> = None;
+
     for note in &project.notes {
         if note.is_rest() {
+            // 呼吸：休止段前 80% 放一段呼吸音（有对应别名才做）
+            if let Some(alias) = &opts.breath_alias {
+                let entry = bank
+                    .find(alias)
+                    .or_else(|| voicebank.and_then(|vb| vb.find(alias)));
+                if let Some(entry) = entry {
+                    let ms = |v: f32| (v * sr as f32 / 1000.0).round() as isize;
+                    let start = ms(entry.offset_ms).max(0) as usize;
+                    let end = if entry.cutoff_ms < 0.0 {
+                        (48_000isize + ms(entry.cutoff_ms)).max(0) as usize
+                    } else {
+                        usize::MAX
+                    };
+                    if let Some((source, _)) = load(&entry.wav) {
+                        let end = end.min(source.len());
+                        if start < end {
+                            let seg = &source[start..end];
+                            let rest_len = tempo_map
+                                .samples_between(note.start_tick, note.end_tick(), sr)
+                                .max(1.0) as usize;
+                            let target = (rest_len as f32 * 0.8) as usize;
+                            let mut breath = crate::dsp::psola(
+                                seg,
+                                crate::dsp::ResampleParams {
+                                    pitch_ratio: 1.0,
+                                    time_ratio: target.max(1) as f32 / seg.len() as f32,
+                                    sample_rate: sr,
+                                },
+                            );
+                            breath.resize(target.max(1), 0.0);
+                            breath.truncate(target.max(1));
+                            let fade = (breath.len() / 4).max(1);
+                            crate::dsp::apply_edge_fade(&mut breath, fade);
+                            let at = tempo_map.samples_at(note.start_tick, sr).round() as usize;
+                            for (i, sample) in breath.iter().enumerate() {
+                                if let Some(dst) = out.samples.get_mut(at + i) {
+                                    *dst += *sample * 0.7;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
 
-        let Some(entry) = bank.find(note.lyric.trim()) else {
-            out.warnings
-                .push(format!("音符 #{}: 找不到别名 `{}`，已跳过", note.index, note.lyric));
+        let lyric = note.lyric.trim();
+        // 有音源时先过音素器（VCV/CVVC 会组合前一元音），否则退回精确匹配
+        let resolved = match voicebank {
+            Some(vb) => vb.resolve(prev_lyric.as_deref(), lyric),
+            None => Some(lyric.to_string()),
+        };
+        let entry = resolved.as_deref().and_then(|alias| {
+            voicebank
+                .and_then(|vb| vb.find(alias))
+                .or_else(|| bank.find(alias))
+        });
+
+        let Some(entry) = entry else {
+            out.warnings.push(format!(
+                "音符 #{}: 找不到别名 `{}`（音素器未命中），已跳过",
+                note.index, note.lyric
+            ));
             out.skipped_notes += 1;
             continue;
         };
@@ -124,7 +212,10 @@ where
         }
         let segment = &source[start..end];
 
-        let target_len = (note.length_ticks as f64 * samples_per_tick).round().max(1.0) as usize;
+        let target_len = tempo_map
+            .samples_between(note.start_tick, note.end_tick(), sr)
+            .round()
+            .max(1.0) as usize;
         let pitch_ratio = 2f32.powf((note.note_num - opts.origin_note) as f32 / 12.0);
         let time_ratio = target_len as f32 / segment.len() as f32;
 
@@ -139,6 +230,20 @@ where
         rendered.resize(target_len, 0.0);
         rendered.truncate(target_len);
 
+        // 颤音：按 VBR 参数对已渲染音频做调制重采样
+        if let Some(v) = &note.vibrato {
+            if v.depth > 0.0 && v.period > 0.0 {
+                let params = crate::dsp::VibratoParams {
+                    rate_hz: 1000.0 / v.period,
+                    depth_cents: v.depth,
+                    fade_in_ms: v.fade_in.max(1.0),
+                    fade_out_ms: v.fade_out.max(1.0),
+                    phase: v.shift / 100.0,
+                };
+                rendered = crate::dsp::apply_vibrato(&rendered, sr, &params);
+            }
+        }
+
         // UST 的音量包络（Envelope）
         if let Some(env) = &note.envelope {
             apply_envelope(&mut rendered, env);
@@ -150,7 +255,7 @@ where
 
         // 元音起点对齐音符位置：声音从 preutterance 之前开始
         let pre = ms(note.pre_utterance.unwrap_or(entry.preutterance_ms)).max(0) as usize;
-        let insert_at = (note.start_tick as f64 * samples_per_tick).round() as usize;
+        let insert_at = tempo_map.samples_at(note.start_tick, sr).round() as usize;
         let insert_at = insert_at.saturating_sub(pre);
 
         for (i, s) in rendered.iter().enumerate() {
@@ -159,6 +264,7 @@ where
             }
         }
         out.rendered_notes += 1;
+        prev_lyric = Some(lyric.to_string());
     }
 
     // 叠加后若超过满刻度，整体缩放而不是硬削波（避免失真）
@@ -219,6 +325,24 @@ fn apply_edges(buf: &mut [f32], fade: usize) {
         let j = buf.len() - 1 - i;
         buf[j] *= w;
     }
+}
+
+/// 便捷入口：从目录加载音源文件，并让音素器解析别名。
+pub fn render_from_dir_with_voicebank(
+    project: &UstProject,
+    bank: &OtoBank,
+    voicebank: &crate::voicebank::Voicebank,
+    voice_dir: impl AsRef<Path>,
+    opts: &RenderOptions,
+) -> RenderOutput {
+    let dir: PathBuf = voice_dir.as_ref().to_path_buf();
+    render_with_voicebank(project, bank, voicebank, opts, |name| {
+        let path = dir.join(name);
+        match crate::wav::Wav::load(&path) {
+            Ok(w) => Some((w.samples, w.sample_rate)),
+            Err(_) => None,
+        }
+    })
 }
 
 /// 便捷入口：从目录加载音源文件（`oto.ini` 里的文件名相对该目录）。
@@ -287,6 +411,36 @@ NoteNum=72
     }
 
     #[test]
+    fn uses_voicebank_phonemizer() {
+        let dir = std::env::temp_dir().join("nanofish-render-vcv");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "a.wav=- a,0,0,0,0,0\nb.wav=a ki,0,0,0,0,0\n",
+        )
+        .unwrap();
+
+        let project = UstProject::parse(
+            "[#0000]\nLength=480\nLyric=ka\nNoteNum=60\n[#0001]\nLength=480\nLyric=ki\nNoteNum=62\n",
+        )
+        .unwrap();
+        let bank = OtoBank::load(dir.join("oto.ini")).unwrap();
+        let vb = crate::voicebank::Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.kind, crate::voicebank::BankKind::Vcv);
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = render_with_voicebank(&project, &bank, &vb, &RenderOptions::default(), |name| {
+            seen.borrow_mut().push(name.to_string());
+            Some((vec![0.05f32; 48_000], 48_000))
+        });
+
+        assert_eq!(out.rendered_notes, 2);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // 第一个音符 → "- a"（a.wav），第二个 → "a ki"（b.wav）
+        assert_eq!(*seen.borrow(), vec!["a.wav".to_string(), "b.wav".to_string()]);
+    }
+
+    #[test]
     fn missing_alias_is_reported_not_fatal() {
         let project = UstProject::parse(UST).unwrap();
         let bank = OtoBank::parse("other.wav=x,0,0,0,0,10\n");
@@ -323,6 +477,34 @@ Envelope=0,5,35,0,100,100,0
         assert!(rms > 0.1, "mid rms = {rms}");
         // 结尾 v4 = 0
         assert!(out.samples[n - 1].abs() < 0.02, "tail = {}", out.samples[n - 1]);
+    }
+
+    #[test]
+    fn tempo_change_shifts_note_positions() {
+        let project = UstProject::parse(
+            "[#SETTING]\nTempo=120\n[#0000]\nLength=480\nLyric=a\nNoteNum=60\n[#0001]\nLength=480\nLyric=a\nNoteNum=60\nTempo=240\n",
+        )
+        .unwrap();
+        let bank = OtoBank::parse("v.wav=a,0,0,0,0,0\n");
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some(tone(220.0, 48_000, 0.25))
+        });
+        // 120BPM 的一拍 0.5s + 240BPM 的一拍 0.25s = 0.75s
+        assert_eq!(out.samples.len(), 36_000);
+    }
+
+    #[test]
+    fn breath_fills_rest() {
+        let project = UstProject::parse("[#0000]\nLength=480\nLyric=R\nNoteNum=60\n").unwrap();
+        let bank = OtoBank::parse("br.wav=br,0,0,0,0,0\n");
+        let opts = RenderOptions {
+            breath_alias: Some("br".to_string()),
+            ..Default::default()
+        };
+        let out = render(&project, &bank, &opts, |_| Some(tone(220.0, 48_000, 0.5)));
+        assert_eq!(out.samples.len(), 24_000);
+        let peak = out.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.05, "休止处没有呼吸音: peak={peak}");
     }
 
     #[test]

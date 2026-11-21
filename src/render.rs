@@ -147,7 +147,13 @@ where
             continue;
         }
 
-        let lyric = note.lyric.trim();
+        // `+` 表示延续上一个音符的歌词（OpenUtau DEFAULT 习惯）
+        let lyric = if note.lyric.trim() == "+" {
+            prev_lyric.clone().unwrap_or_default()
+        } else {
+            note.lyric.trim().to_string()
+        };
+        let lyric = lyric.as_str();
         // 有音源时先过音素器（VCV/CVVC 会组合前一元音），否则退回精确匹配
         let resolved = match voicebank {
             Some(vb) => vb.resolve(prev_lyric.as_deref(), lyric),
@@ -160,8 +166,13 @@ where
         });
 
         let Some(entry) = entry else {
+            let hint = if lyric.chars().any(|c| !c.is_ascii() && !is_kana(c)) {
+                "；汉字请写成 `汉字(かんじ)` 形式"
+            } else {
+                ""
+            };
             out.warnings.push(format!(
-                "音符 #{}: 找不到别名 `{}`（音素器未命中），已跳过",
+                "音符 #{}: 找不到别名 `{}`（音素器未命中）{hint}，已跳过",
                 note.index, note.lyric
             ));
             out.skipped_notes += 1;
@@ -283,6 +294,10 @@ where
 /// 采用常见的 ADSR 解读：从 (0, v1) 保持到 p1，在 p2 到达 v2，
 /// 保持到 p3 的 v3，再在结尾衰减到 v4；p/v 都是 0..100 的百分比。
 /// UTAU 对这个字段的实现有多个流派，这里选择最常见的一种并保持可预测。
+fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3041..=0x309F | 0x30A1..=0x30FF)
+}
+
 fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope) {
     if buf.is_empty() {
         return;
@@ -491,6 +506,20 @@ Envelope=0,5,35,0,100,100,0
         });
         // 120BPM 的一拍 0.5s + 240BPM 的一拍 0.25s = 0.75s
         assert_eq!(out.samples.len(), 36_000);
+    }
+
+    #[test]
+    fn plus_lyric_extends_previous() {
+        let project = UstProject::parse(
+            "[#0000]\nLength=480\nLyric=ka\nNoteNum=60\n[#0001]\nLength=480\nLyric=+\nNoteNum=62\n",
+        )
+        .unwrap();
+        let bank = OtoBank::parse("v.wav=ka,0,0,0,0,0\n");
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some(tone(220.0, 48_000, 1.0))
+        });
+        assert_eq!(out.rendered_notes, 2);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 
     #[test]

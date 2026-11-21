@@ -112,37 +112,30 @@ impl Voicebank {
 
     /// 按优先级列出候选别名（供 UI 展示"为什么选这个"）。
     pub fn candidates(&self, prev_lyric: Option<&str>, lyric: &str) -> Vec<String> {
-        let lyric = lyric.trim();
+        let raw = lyric.trim();
+        let lyric = reading_of(raw);
         let mut out = Vec::new();
+        if lyric != raw {
+            // 音源若直接以汉字为别名，优先精确命中
+            out.push(raw.to_string());
+        }
         let prev_vowel = prev_lyric.and_then(vowel_of);
-
-        match self.kind {
-            BankKind::Vcv => {
-                if let Some(v) = prev_vowel.as_deref() {
-                    out.push(format!("{v} {lyric}"));
-                    if let Some(cur_v) = vowel_of(lyric) {
-                        out.push(format!("{v} {cur_v}"));
-                    }
+        // 依次尝试原文/假名/罗马音三种写法，覆盖 VCV、CVVC 与 CV 音源
+        for form in reading_forms(lyric) {
+            let cur_vowel = vowel_of(&form);
+            if let Some(pv) = prev_vowel.as_deref() {
+                out.push(format!("{pv} {form}"));
+                if let Some(cur) = cur_vowel.as_deref() {
+                    out.push(format!("{pv} {cur}"));
                 }
-                if let Some(v) = vowel_of(lyric) {
-                    out.push(format!("- {v}"));
-                }
-                out.push(format!("- {lyric}"));
-                out.push(lyric.to_string());
             }
-            BankKind::Cvvc => {
-                if let Some(v) = prev_vowel.as_deref() {
-                    out.push(format!("{v} {lyric}"));
-                }
-                out.push(format!("- {lyric}"));
-                out.push(lyric.to_string());
+            if let Some(cur) = cur_vowel.as_deref() {
+                out.push(format!("- {cur}"));
             }
-            _ => {
-                out.push(lyric.to_string());
-                // 少数 CV 音源把元音单独存为 "a" 之类的别名，歌词却是 "か"
-                if let Some(v) = vowel_of(lyric) {
-                    out.push(v);
-                }
+            out.push(format!("- {form}"));
+            out.push(form.clone());
+            if let Some(cur) = cur_vowel {
+                out.push(cur);
             }
         }
         out.dedup();
@@ -194,15 +187,130 @@ fn load_character(path: &Path) -> CharacterInfo {
     info
 }
 
+/// 取歌词的"读音"：
+/// * `漢字(かんじ)` / `漢字[かんじ]` / `漢字（かんじ）` / `漢字［かんじ］` → 括号内容
+/// * 没有注音时返回原歌词
+pub fn reading_of(lyric: &str) -> &str {
+    let s = lyric.trim();
+    for (open, close) in [('(', ')'), ('[', ']'), ('（', '）'), ('［', '］')] {
+        if let Some(start) = s.rfind(open) {
+            if s.ends_with(close) && start + open.len_utf8() < s.len() - close.len_utf8() {
+                let inner = &s[start + open.len_utf8()..s.len() - close.len_utf8()];
+                if !inner.trim().is_empty() {
+                    return inner.trim();
+                }
+            }
+        }
+    }
+    s
+}
+
+/// 罗马音 → 平假名（覆盖五十音、浊音、拗音；长音按 `-` 处理）。
+const ROMAJI_KANA: &[(&str, &str)] = &[
+    ("kya","きゃ"),("kyu","きゅ"),("kyo","きょ"),("gya","ぎゃ"),("gyu","ぎゅ"),("gyo","ぎょ"),
+    ("sha","しゃ"),("shu","しゅ"),("sho","しょ"),("sya","しゃ"),("syu","しゅ"),("syo","しょ"),
+    ("ja","じゃ"),("ju","じゅ"),("jo","じょ"),("jya","じゃ"),("jyu","じゅ"),("jyo","じょ"),
+    ("cha","ちゃ"),("chu","ちゅ"),("cho","ちょ"),("cya","ちゃ"),("cyu","ちゅ"),("cyo","ちょ"),
+    ("nya","にゃ"),("nyu","にゅ"),("nyo","にょ"),("hya","ひゃ"),("hyu","ひゅ"),("hyo","ひょ"),
+    ("bya","びゃ"),("byu","びゅ"),("byo","びょ"),("pya","ぴゃ"),("pyu","ぴゅ"),("pyo","ぴょ"),
+    ("mya","みゃ"),("myu","みゅ"),("myo","みょ"),("rya","りゃ"),("ryu","りゅ"),("ryo","りょ"),
+    ("shi","し"),("chi","ち"),("tsu","つ"),("thi","てぃ"),("dhi","でぃ"),
+    ("ka","か"),("ki","き"),("ku","く"),("ke","け"),("ko","こ"),
+    ("ga","が"),("gi","ぎ"),("gu","ぐ"),("ge","げ"),("go","ご"),
+    ("sa","さ"),("su","す"),("se","せ"),("so","そ"),
+    ("za","ざ"),("zu","ず"),("ze","ぜ"),("zo","ぞ"),
+    ("ta","た"),("te","て"),("to","と"),("da","だ"),("de","で"),("do","ど"),
+    ("na","な"),("ni","に"),("nu","ぬ"),("ne","ね"),("no","の"),
+    ("ha","は"),("hi","ひ"),("fu","ふ"),("he","へ"),("ho","ほ"),
+    ("ba","ば"),("bi","び"),("bu","ぶ"),("be","べ"),("bo","ぼ"),
+    ("pa","ぱ"),("pi","ぴ"),("pu","ぷ"),("pe","ぺ"),("po","ぽ"),
+    ("ma","ま"),("mi","み"),("mu","む"),("me","め"),("mo","も"),
+    ("ya","や"),("yu","ゆ"),("yo","よ"),
+    ("ra","ら"),("ri","り"),("ru","る"),("re","れ"),("ro","ろ"),
+    ("wa","わ"),("wo","を"),("nn","ん"),("n","ん"),
+    ("a","あ"),("i","い"),("u","う"),("e","え"),("o","お"),
+];
+
+fn romaji_to_hiragana(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text.to_ascii_lowercase();
+    while !rest.is_empty() {
+        if let Some(rest2) = rest.strip_prefix('-') {
+            out.push('ー');
+            rest = rest2.to_string();
+            continue;
+        }
+        let mut matched = false;
+        for (ro, kana) in ROMAJI_KANA {
+            if rest.starts_with(ro) {
+                out.push_str(kana);
+                rest = rest[ro.len()..].to_string();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn hiragana_to_romaji(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest: String = text.chars().map(to_hiragana_char).collect();
+    'outer: while !rest.is_empty() {
+        if rest.starts_with('ー') {
+            out.push('-');
+            rest = rest['ー'.len_utf8()..].to_string();
+            continue;
+        }
+        for (ro, kana) in ROMAJI_KANA.iter().rev() {
+            if *kana != "ん" && rest.starts_with(kana) {
+                out.push_str(ro);
+                rest = rest[kana.len()..].to_string();
+                continue 'outer;
+            }
+        }
+        if rest.starts_with('ん') {
+            out.push('n');
+            rest = rest['ん'.len_utf8()..].to_string();
+            continue;
+        }
+        return None;
+    }
+    Some(out)
+}
+
+/// 读音的可选写法（原文、假名、罗马音），供音素器交叉匹配。
+fn reading_forms(reading: &str) -> Vec<String> {
+    let mut forms = vec![reading.to_string()];
+    let all_ascii = reading.chars().all(|c| c.is_ascii_alphabetic() || c == '-');
+    if all_ascii {
+        if let Some(kana) = romaji_to_hiragana(reading) {
+            forms.push(kana);
+        }
+    } else if let Some(ro) = hiragana_to_romaji(reading) {
+        forms.push(ro);
+    }
+    forms.dedup();
+    forms
+}
+
 /// 从歌词里取元音（支持平假名与罗马音）。
 pub fn vowel_of(lyric: &str) -> Option<String> {
-    let s = lyric.trim();
+    let s = reading_of(lyric).trim();
     if s.is_empty() {
         return None;
     }
 
-    // 罗马音：取最后一个元音字母
-    if s.chars().all(|c| c.is_ascii_alphabetic()) {
+    // 罗马音：先尝试转假名取尾音，失败再退回"最后一个元音字母"
+    if s.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
+        if let Some(kana) = romaji_to_hiragana(s) {
+            if let Some(v) = kana_vowel(&kana) {
+                return Some(v);
+            }
+        }
         let lower = s.to_ascii_lowercase();
         return lower
             .chars()
@@ -211,12 +319,39 @@ pub fn vowel_of(lyric: &str) -> Option<String> {
             .map(|c| c.to_string());
     }
 
-    // 平假名 / 片假名：按行归并到五元音
-    let first = s.chars().next()?;
-    KANA_VOWEL
-        .iter()
-        .find(|(k, _)| k.contains(first))
-        .map(|(_, v)| (*v).to_string())
+    kana_vowel(s)
+}
+
+/// 片假名 → 平假名（只处理清音/浊音区，长音符保持）。
+fn to_hiragana_char(c: char) -> char {
+    match c as u32 {
+        0x30A1..=0x30F6 => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn kana_vowel(text: &str) -> Option<String> {
+    let mut chars: Vec<char> = text
+        .chars()
+        .map(to_hiragana_char)
+        .filter(|c| *c != 'っ')
+        .collect();
+    // 长音「ー」沿用前一个假名的元音
+    while let Some(&last) = chars.last() {
+        if last == 'ー' {
+            chars.pop();
+            continue;
+        }
+        let v = KANA_VOWEL
+            .iter()
+            .find(|(k, _)| k.contains(last))
+            .map(|(_, v)| (*v).to_string());
+        if v.is_some() {
+            return v;
+        }
+        return None;
+    }
+    None
 }
 
 /// 五十音 → 元音（只收常用清音/浊音/半浊音）。
@@ -234,6 +369,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kanji_annotation_uses_reading() {
+        assert_eq!(reading_of("漢字(かんじ)"), "かんじ");
+        assert_eq!(reading_of("歌[うた]"), "うた");
+        assert_eq!(reading_of("君（きみ）"), "きみ");
+        assert_eq!(reading_of("空"), "空");
+        assert_eq!(vowel_of("歌(うた)").as_deref(), Some("a"));
+        assert_eq!(vowel_of("君(きみ)").as_deref(), Some("i"));
+    }
+
+    #[test]
+    fn annotated_kanji_resolves_to_kana_alias() {
+        let dir = std::env::temp_dir().join("nanofish-vb-kanji");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oto.ini"), "a.wav=- a,0,0,0,0,0\nb.wav=a きみ,0,0,0,0,0\n").unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.resolve(None, "歌(うた)").as_deref(), Some("- a"));
+        assert_eq!(vb.resolve(Some("歌(うた)"), "君(きみ)").as_deref(), Some("a きみ"));
+    }
+
+    #[test]
     fn vowels_from_kana_and_romaji() {
         assert_eq!(vowel_of("か").as_deref(), Some("a"));
         assert_eq!(vowel_of("し").as_deref(), Some("i"));
@@ -243,6 +398,36 @@ mod tests {
         assert_eq!(vowel_of("ka").as_deref(), Some("a"));
         assert_eq!(vowel_of("shi").as_deref(), Some("i"));
         assert_eq!(vowel_of("").as_deref(), None);
+    }
+
+    #[test]
+    fn romaji_kana_roundtrip() {
+        assert_eq!(romaji_to_hiragana("ka").as_deref(), Some("か"));
+        assert_eq!(romaji_to_hiragana("kya").as_deref(), Some("きゃ"));
+        assert_eq!(romaji_to_hiragana("shimbun").as_deref(), None); // 未收录的音节
+        assert_eq!(hiragana_to_romaji("か").as_deref(), Some("ka"));
+        assert_eq!(vowel_of("ka").as_deref(), Some("a"));
+        assert_eq!(vowel_of("shi").as_deref(), Some("i"));
+        assert_eq!(vowel_of("きー").as_deref(), Some("i"));
+        assert_eq!(vowel_of("コーヒー").as_deref(), Some("i"));
+        assert_eq!(vowel_of("っか").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn cross_script_aliases_resolve() {
+        let dir = std::env::temp_dir().join("nanofish-vb-crossscript");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 假名别名音源 + 罗马音歌词
+        std::fs::write(dir.join("oto.ini"), "a.wav=- a,0,0,0,0,0\nb.wav=a き,0,0,0,0,0\n").unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.resolve(Some("ka"), "ki").as_deref(), Some("a き"));
+
+        // 罗马音别名音源 + 假名歌词
+        let dir2 = std::env::temp_dir().join("nanofish-vb-crossscript2");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("oto.ini"), "a.wav=- a,0,0,0,0,0\nb.wav=a ki,0,0,0,0,0\n").unwrap();
+        let vb2 = Voicebank::open(&dir2).unwrap();
+        assert_eq!(vb2.resolve(Some("か"), "き").as_deref(), Some("a ki"));
     }
 
     #[test]

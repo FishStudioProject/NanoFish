@@ -1,2 +1,2 @@
-name=NovaVoice 合成音源
+name=ColorfulVoice 合成音源
 author=NanoFish

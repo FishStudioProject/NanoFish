@@ -1,6 +1,6 @@
 # NanoFish
 
-NovaVoice 的纯 Rust 计算引擎：UST / oto.ini 解析、WSOLA 变调与时间拉伸、音源（CV/VCV/CVVC 音素器）、
+ColorfulVoice 的纯 Rust 计算引擎：UST / oto.ini 解析、WSOLA 变调与时间拉伸、音源（CV/VCV/CVVC 音素器）、
 多轨混音、颤音/呼吸/力度、ONNX 共振峰推理、miniaudio 播放。对外只暴露 C ABI，宿主为
 **ColorfulVoice**（Avalonia/C#，同工作区的兄弟目录）。
 

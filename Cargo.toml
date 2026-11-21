@@ -3,7 +3,7 @@ name = "nanofish"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
-description = "NanoFish — NovaVoice 的纯 DSP 计算引擎（C ABI / 零拷贝）"
+description = "NanoFish — ColorfulVoice 的纯 DSP 计算引擎（C ABI / 零拷贝）"
 license = "MIT OR Apache-2.0"
 
 [lib]

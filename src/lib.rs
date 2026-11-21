@@ -1,4 +1,4 @@
-//! NanoFish —— NovaVoice 的纯计算引擎。
+//! NanoFish —— ColorfulVoice 的纯计算引擎。
 //!
 //! 设计约束（见项目计划书 Phase 0）：
 //! * 本 crate 不依赖任何 UI 框架，只做 DSP 计算；

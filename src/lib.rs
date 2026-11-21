@@ -10,12 +10,15 @@ pub mod audio;
 pub mod dsp;
 pub mod render;
 pub mod ffi;
+#[cfg(feature = "ai")]
+pub mod model;
 pub mod oto;
 #[cfg(feature = "audio")]
 pub mod player;
 pub mod text;
 pub mod wav;
 pub mod ust;
+pub mod voicebank;
 
 /// 引擎语义版本号。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

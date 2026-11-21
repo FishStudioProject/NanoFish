@@ -14,11 +14,14 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["audio"]
+# ONNX 共振峰推理（纯 Rust tract，可交叉编译到 Android）
+ai = ["dep:tract-onnx"]
 # 原生音频输出（miniaudio C 代码，Android 交叉编译需要 NDK 头文件）
 audio = []
 
 [dependencies]
 rayon = "=1.10.0"
+tract-onnx = { version = "0.21.19", optional = true }
 # UTAU 老音源的 UST / oto.ini 常见 Shift-JIS 编码
 encoding_rs = "=0.8.35"
 

@@ -99,6 +99,29 @@ typedef struct NfOtoBank {
 int32_t nanofish_load_oto(const char *path_utf8, NfOtoBank *out);
 void    nanofish_free_oto(NfOtoBank *bank);
 
+/* ---- 音源导入与音素器 ---- */
+
+typedef struct NfVoicebank NfVoicebank;
+
+typedef struct NfVoicebankInfo {
+    uint8_t name[64];
+    uint8_t image[128];
+    uint32_t alias_count;
+    uint32_t kind;          /* 0=CV 1=VCV 2=CVVC 3=UNKNOWN */
+} NfVoicebankInfo;
+
+NfVoicebank *nanofish_voicebank_open(const char *dir_utf8);
+int32_t nanofish_voicebank_info(const NfVoicebank *vb, NfVoicebankInfo *out);
+/* 返回 0 成功 / 1 未匹配 / 2 缓冲不足 / 3 空指针 */
+int32_t nanofish_voicebank_resolve(const NfVoicebank *vb, const char *prev_lyric,
+                                   const char *lyric, char *out, size_t cap);
+void nanofish_voicebank_free(NfVoicebank *vb);
+
+/* ---- ONNX 共振峰推理（编译时启用 ai feature 才有实现）---- */
+
+/* features: 8 个 f32；out: [f1_offset, f2_offset]（Hz，已裁剪到 ±60） */
+int32_t nanofish_formant_offsets(const float *features8, float *out2);
+
 /* ---- 渲染 ---- */
 
 /** 渲染整首 UST 为单声道 PCM；成功时 out 由宿主用 nanofish_free_audio 释放 */

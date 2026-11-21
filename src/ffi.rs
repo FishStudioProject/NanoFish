@@ -301,6 +301,132 @@ pub unsafe extern "C" fn nanofish_render_ust(
     NF_OK
 }
 
+/// 音源摘要（供宿主展示）。
+#[repr(C)]
+#[derive(Debug)]
+pub struct NfVoicebankInfo {
+    pub name: [u8; 64],
+    pub image: [u8; 128],
+    pub alias_count: u32,
+    /// 0=CV 1=VCV 2=CVVC 3=UNKNOWN
+    pub kind: u32,
+}
+
+impl NfVoicebankInfo {
+    const fn empty() -> Self {
+        Self { name: [0; 64], image: [0; 128], alias_count: 0, kind: 3 }
+    }
+}
+
+/// 打开音源目录（含 oto.ini）；失败返回 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_voicebank_open(dir: *const c_char) -> *mut crate::voicebank::Voicebank {
+    if dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    let dir = CStr::from_ptr(dir).to_string_lossy().into_owned();
+    match crate::voicebank::Voicebank::open(&dir) {
+        Ok(vb) => Box::into_raw(Box::new(vb)),
+        Err(e) => {
+            set_last_error(&format!("nanofish_voicebank_open: {e}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 取音源摘要。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_voicebank_info(
+    vb: *const crate::voicebank::Voicebank,
+    out: *mut NfVoicebankInfo,
+) -> i32 {
+    if vb.is_null() || out.is_null() {
+        return NF_ERR_NULL_POINTER;
+    }
+    let vb = &*vb;
+    *out = NfVoicebankInfo {
+        name: copy_fixed(&vb.character.name),
+        image: copy_fixed(vb.character.image.as_deref().unwrap_or("")),
+        alias_count: vb.alias_count() as u32,
+        kind: match vb.kind {
+            crate::voicebank::BankKind::Cv => 0,
+            crate::voicebank::BankKind::Vcv => 1,
+            crate::voicebank::BankKind::Cvvc => 2,
+            crate::voicebank::BankKind::Unknown => 3,
+        },
+    };
+    NF_OK
+}
+
+/// 解析歌词对应的别名，写入 out（NUL 结尾）。0 成功，1 未匹配，2 缓冲不足，3 空指针。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_voicebank_resolve(
+    vb: *const crate::voicebank::Voicebank,
+    prev: *const c_char,
+    cur: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    if vb.is_null() || cur.is_null() || out.is_null() || cap == 0 {
+        return 3;
+    }
+    let cur = CStr::from_ptr(cur).to_string_lossy();
+    let prev = if prev.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr(prev).to_string_lossy().into_owned())
+    };
+    match (*vb).resolve(prev.as_deref(), &cur) {
+        Some(alias) => {
+            let bytes = alias.as_bytes();
+            if bytes.len() + 1 > cap {
+                return 2;
+            }
+            let dst = std::slice::from_raw_parts_mut(out as *mut u8, cap);
+            dst[..bytes.len()].copy_from_slice(bytes);
+            dst[bytes.len()] = 0;
+            0
+        }
+        None => 1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_voicebank_free(vb: *mut crate::voicebank::Voicebank) {
+    if !vb.is_null() {
+        drop(Box::from_raw(vb));
+    }
+}
+
+/// ONNX 共振峰偏移推理：`features` 读 8 个 f32，结果写 `out[0..2]`（Hz）。
+///
+/// # Safety
+/// 两个指针都必须非空；`features` 至少 8 个 f32，`out` 至少 2 个。
+#[cfg(feature = "ai")]
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_formant_offsets(features: *const f32, out: *mut f32) -> i32 {
+    if features.is_null() || out.is_null() {
+        return NF_ERR_NULL_POINTER;
+    }
+    let mut input = [0f32; 8];
+    input.copy_from_slice(std::slice::from_raw_parts(features, 8));
+    let model = match crate::model::embedded() {
+        Ok(m) => m,
+        Err(_) => return NF_ERR_IO,
+    };
+    match model.predict(input) {
+        Ok([f1, f2]) => {
+            out.write(f1);
+            out.add(1).write(f2);
+            NF_OK
+        }
+        Err(e) => {
+            set_last_error(&format!("nanofish_formant_offsets: {e}"));
+            NF_ERR_IO
+        }
+    }
+}
+
 /// 保存 UST（保留 extras 里的原始字段）。
 ///
 /// # Safety

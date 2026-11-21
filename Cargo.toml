@@ -17,6 +17,9 @@ rayon = "=1.10.0"
 # UTAU 老音源的 UST / oto.ini 常见 Shift-JIS 编码
 encoding_rs = "=0.8.35"
 
+[build-dependencies]
+cc = "1"
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -224,6 +224,8 @@ pub struct UstNote {
     pub envelope: Option<Envelope>,
     pub vibrato: Option<Vibrato>,
     pub extras: BTreeMap<String, String>,
+    /// 解析时的原始 `key=value` 行（保存时原样写回，避免丢 PBS/Envelope 等字段）
+    pub raw_lines: Vec<String>,
 }
 
 impl UstNote {
@@ -457,6 +459,7 @@ fn parse_note(
     let mut vibrato = None;
     let mut extras = BTreeMap::new();
 
+    let mut raw_lines: Vec<String> = Vec::new();
     let mut pbs = String::new();
     let mut pbw = String::new();
     let mut pby = String::new();
@@ -470,6 +473,7 @@ fn parse_note(
             ));
         };
         let value = value.trim();
+        raw_lines.push(line.to_string());
         match key {
             "Length" => {
                 if let Some(v) = parse_f32(value) {
@@ -550,6 +554,7 @@ fn parse_note(
         envelope,
         vibrato,
         extras,
+        raw_lines,
     };
 
     Ok((note, start_tick, start_tick + length_ticks))
@@ -662,6 +667,52 @@ fn parse_pitch_bend(pbs: &str, pbw: &str, pby: &str, pbm: &str) -> PitchBend {
         .collect();
 
     bend
+}
+
+/// 保存时每个音符需要的最小信息。
+pub struct UstNoteOut<'a> {
+    pub start_tick: u64,
+    pub length_ticks: u64,
+    pub note_num: i32,
+    pub lyric: &'a str,
+    /// 原样写回的附加行（PBS / PBW / Envelope / VBR / Velocity ...）
+    pub extras: &'a str,
+}
+
+/// 生成 UST 文本（UST 2.0：Delta + Duration，允许音符重叠/留空）。
+pub fn write_ust(notes: &[UstNoteOut<'_>], tempo: f32, project_name: &str) -> String {
+    let mut out = String::new();
+    out.push_str("[#VERSION]\nUST Version1.2\n[#SETTING]\n");
+    out.push_str(&format!("Tempo={:.2}\nTracks=1\n", tempo.max(1.0)));
+    if !project_name.is_empty() {
+        out.push_str(&format!("ProjectName={project_name}\n"));
+    }
+    out.push_str("Mode2=True\n");
+
+    let mut prev_start: i64 = 0;
+    for (i, note) in notes.iter().enumerate() {
+        let delta = note.start_tick as i64 - prev_start;
+        prev_start = note.start_tick as i64;
+        out.push_str(&format!(
+            "[#{i:04}]\nDelta={delta}\nDuration={}\nLength={}\nLyric={}\nNoteNum={}\n",
+            note.length_ticks, note.length_ticks, note.lyric, note.note_num
+        ));
+        for line in note.extras.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // 这些字段由写出行生成，避免重复
+            let key = line.split('=').next().unwrap_or("").trim();
+            if matches!(key, "Length" | "Delta" | "Duration" | "Lyric" | "NoteNum" | "Tempo") {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("[#TRACKEND]\n");
+    out
 }
 
 #[cfg(test)]
@@ -788,6 +839,38 @@ NoteNum=62
         let p = UstProject::parse(src).unwrap();
         assert_eq!(p.settings.tempo, 90.0);
         assert_eq!(p.notes[0].length_ticks, 96);
+    }
+
+    #[test]
+    fn write_roundtrip_preserves_pitch_and_envelope() {
+        let p = UstProject::parse(SAMPLE).unwrap();
+        let extras: Vec<String> = p.notes.iter().map(|n| n.raw_lines.join("\n")).collect();
+        let outs: Vec<UstNoteOut> = p
+            .notes
+            .iter()
+            .zip(extras.iter())
+            .map(|(n, e)| UstNoteOut {
+                start_tick: n.start_tick,
+                length_ticks: n.length_ticks,
+                note_num: n.note_num,
+                lyric: &n.lyric,
+                extras: e,
+            })
+            .collect();
+        let text = write_ust(&outs, p.settings.tempo, "回写测试");
+        let back = UstProject::parse(&text).unwrap();
+
+        assert_eq!(back.notes.len(), p.notes.len());
+        assert_eq!(back.settings.tempo, 120.0);
+        assert_eq!(back.notes[2].note_num, 62);
+        assert_eq!(back.notes[2].lyric, "き");
+        // PBS/PBW/PBY/PBM 与 Envelope/VBR 都应保留
+        let pitch = back.notes[2].pitch.as_ref().expect("pitch preserved");
+        assert_eq!(pitch.points().len(), 3);
+        assert!(back.notes[2].envelope.is_some());
+        assert!(back.notes[2].vibrato.is_some());
+        // 休止符
+        assert!(back.notes[1].is_rest());
     }
 
     #[test]

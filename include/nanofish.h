@@ -45,6 +45,80 @@ void nanofish_free_audio(NfAudioBuffer *out);
 /** 计算 RMS（宿主可用来验证 Span 映射内容） */
 float nanofish_rms(const float *data, size_t len);
 
+/* ---- UST 加载（Phase 2.1）---- */
+
+typedef struct NfNote {
+    uint32_t start_tick;
+    uint32_t length_ticks;
+    int32_t  note_num;
+    uint32_t flags;        /* bit0 = 休止符 */
+    uint32_t extras_off;   /* 附加字段在 extras blob 中的偏移 */
+    uint32_t extras_len;
+    uint8_t  lyric[64];    /* UTF-8，NUL 结尾 */
+} NfNote;
+
+typedef struct NfUstData {
+    NfNote *notes;         /* Rust 分配，宿主只读 */
+    size_t  note_count;
+    size_t  capacity;
+    float   tempo;
+    uint8_t *extras;       /* 所有音符附加行拼接（UTF-8） */
+    size_t  extras_len;
+    size_t  extras_capacity;
+} NfUstData;
+
+/** 读取并解析 UST；成功后必须调用 nanofish_free_ust */
+int32_t nanofish_load_ust(const char *path_utf8, NfUstData *out);
+
+/** 保存 UST；extras 为附加字段 blob，原样写回（保留 PBS/Envelope 等） */
+int32_t nanofish_save_ust(const char *path_utf8, float tempo,
+                          const NfNote *notes, size_t count,
+                          const uint8_t *extras, size_t extras_len);
+
+/** 释放音符数组并清零结构体 */
+void nanofish_free_ust(NfUstData *data);
+
+/* ---- 音源（oto.ini）---- */
+
+typedef struct NfOtoEntry {
+    uint8_t alias[64];
+    uint8_t wav[128];
+    float   offset_ms;
+    float   consonant_ms;
+    float   cutoff_ms;
+    float   preutterance_ms;
+    float   overlap_ms;
+} NfOtoEntry;
+
+typedef struct NfOtoBank {
+    NfOtoEntry *entries;
+    size_t      count;
+    size_t      capacity;
+} NfOtoBank;
+
+int32_t nanofish_load_oto(const char *path_utf8, NfOtoBank *out);
+void    nanofish_free_oto(NfOtoBank *bank);
+
+/* ---- 渲染 ---- */
+
+/** 渲染整首 UST 为单声道 PCM；成功时 out 由宿主用 nanofish_free_audio 释放 */
+int32_t nanofish_render_ust(const char *ust_path, const char *oto_path,
+                            const char *voice_dir, uint32_t sample_rate,
+                            NfAudioBuffer *out);
+
+/* ---- 音频播放（miniaudio；无声卡时回退 null 后端）---- */
+
+typedef struct NfPlayer NfPlayer;
+
+NfPlayer *nanofish_player_create(uint32_t sample_rate, uint16_t channels);
+uint32_t nanofish_player_push(NfPlayer *p, const float *interleaved, uint32_t frames);
+int32_t  nanofish_player_start(NfPlayer *p);
+void     nanofish_player_stop(NfPlayer *p);
+void     nanofish_player_destroy(NfPlayer *p);
+uint64_t nanofish_player_position(const NfPlayer *p);
+uint32_t nanofish_player_queued(const NfPlayer *p);
+int32_t  nanofish_player_is_null(const NfPlayer *p);
+
 /** 返回 C 字符串字节长度，仅用于 ABI 冒烟测试 */
 size_t nanofish_echo_len(const char *s);
 

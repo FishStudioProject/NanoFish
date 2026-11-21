@@ -19,6 +19,8 @@ pub const NF_OK: i32 = 0;
 pub const NF_ERR_INVALID_ARGUMENT: i32 = 1;
 /// 必填指针为 NULL。
 pub const NF_ERR_NULL_POINTER: i32 = 2;
+/// 文件读取或解析失败。
+pub const NF_ERR_IO: i32 = 3;
 
 /// 跨语言音频缓冲区（POD，字段顺序冻结，改动需同步 C# 结构体）。
 #[repr(C)]
@@ -142,6 +144,460 @@ pub unsafe extern "C" fn nanofish_free_audio(out: *mut NfAudioBuffer) {
     *out = NfAudioBuffer::empty();
 }
 
+/// 创建原生播放器（交错 f32）。返回 NULL 表示没有可用音频后端。
+///
+/// # Safety
+/// 指针由 [`nanofish_player_destroy`] 释放。
+#[no_mangle]
+pub extern "C" fn nanofish_player_create(sample_rate: u32, channels: u16) -> *mut crate::player::Player {
+    match crate::player::Player::new(sample_rate, channels, 500) {
+        Some(p) => Box::into_raw(Box::new(p)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// 推入交错样本，返回写入帧数。
+///
+/// # Safety
+/// `player` 必须来自 `nanofish_player_create`；`data` 至少 `frames * channels` 个 f32。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_player_push(
+    player: *mut crate::player::Player,
+    data: *const f32,
+    frames: u32,
+) -> u32 {
+    if player.is_null() || data.is_null() || frames == 0 {
+        return 0;
+    }
+    let p = &mut *player;
+    let len = frames as usize * (*player).channels().max(1) as usize;
+    let slice = std::slice::from_raw_parts(data, len);
+    p.push(slice) as u32
+}
+
+/// # Safety
+/// `player` 必须来自 `nanofish_player_create`。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_player_start(player: *mut crate::player::Player) -> i32 {
+    if player.is_null() {
+        return NF_ERR_NULL_POINTER;
+    }
+    if (*player).start() { NF_OK } else { -1 }
+}
+
+/// # Safety
+/// `player` 必须来自 `nanofish_player_create`。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_player_stop(player: *mut crate::player::Player) {
+    if !player.is_null() {
+        (*player).stop();
+    }
+}
+
+/// # Safety
+/// `player` 必须来自 `nanofish_player_create`，且只能调用一次。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_player_destroy(player: *mut crate::player::Player) {
+    if !player.is_null() {
+        drop(Box::from_raw(player));
+    }
+}
+
+/// 已播放帧数。
+///
+/// # Safety
+/// `player` 必须来自 `nanofish_player_create`。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_player_position(player: *const crate::player::Player) -> u64 {
+    if player.is_null() {
+        return 0;
+    }
+    (*player).position_frames()
+}
+
+/// 尚未播出的帧数。
+///
+/// # Safety
+/// `player` 必须来自 `nanofish_player_create`。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_player_queued(player: *const crate::player::Player) -> u32 {
+    if player.is_null() {
+        return 0;
+    }
+    (*player).queued_frames() as u32
+}
+
+/// 1 = 无可用声卡（null 后端），0 = 真实后端，-1 = 无效句柄。
+///
+/// # Safety
+/// `player` 必须来自 `nanofish_player_create`。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_player_is_null(player: *const crate::player::Player) -> i32 {
+    if player.is_null() {
+        return -1;
+    }
+    i32::from((*player).is_null_backend())
+}
+
+/// 渲染 UST 工程为 PCM（单声道 f32），返回的缓冲区由宿主 free。
+///
+/// # Safety
+/// 三个路径都必须是合法的 NUL 结尾 UTF-8 字符串；`out` 必须可写。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_render_ust(
+    ust_path: *const c_char,
+    oto_path: *const c_char,
+    voice_dir: *const c_char,
+    sample_rate: u32,
+    out: *mut NfAudioBuffer,
+) -> i32 {
+    if ust_path.is_null() || oto_path.is_null() || voice_dir.is_null() || out.is_null() {
+        set_last_error("nanofish_render_ust: null pointer");
+        return NF_ERR_NULL_POINTER;
+    }
+    let ust_path = CStr::from_ptr(ust_path).to_string_lossy().into_owned();
+    let oto_path = CStr::from_ptr(oto_path).to_string_lossy().into_owned();
+    let voice_dir = CStr::from_ptr(voice_dir).to_string_lossy().into_owned();
+
+    let project = match crate::ust::UstProject::load(&ust_path) {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(&format!("nanofish_render_ust: {e}"));
+            return NF_ERR_IO;
+        }
+    };
+    let bank = match crate::oto::OtoBank::load(&oto_path) {
+        Ok(b) => b,
+        Err(e) => {
+            set_last_error(&format!("nanofish_render_ust: {e}"));
+            return NF_ERR_IO;
+        }
+    };
+
+    let opts = crate::render::RenderOptions {
+        sample_rate,
+        ..Default::default()
+    };
+    let result = crate::render::render_from_dir(&project, &bank, &voice_dir, &opts);
+
+    let mut samples = result.samples;
+    let buffer = NfAudioBuffer {
+        data: samples.as_mut_ptr(),
+        len: samples.len(),
+        capacity: samples.capacity(),
+        sample_rate,
+    };
+    std::mem::forget(samples);
+    *out = buffer;
+    set_last_error("");
+    NF_OK
+}
+
+/// 保存 UST（保留 extras 里的原始字段）。
+///
+/// # Safety
+/// `path` 为 NUL 结尾 UTF-8；`notes` 指向 `count` 个 NfNote；
+/// `extras` 指向 `extras_len` 字节的 UTF-8 blob。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_save_ust(
+    path: *const c_char,
+    tempo: f32,
+    notes: *const NfNote,
+    count: usize,
+    extras: *const u8,
+    extras_len: usize,
+) -> i32 {
+    if path.is_null() || notes.is_null() {
+        set_last_error("nanofish_save_ust: null pointer");
+        return NF_ERR_NULL_POINTER;
+    }
+    let path = CStr::from_ptr(path).to_string_lossy().into_owned();
+    let note_slice = std::slice::from_raw_parts(notes, count);
+    let blob: &[u8] = if extras.is_null() || extras_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(extras, extras_len)
+    };
+
+    let mut lyric_bufs: Vec<String> = Vec::with_capacity(count);
+    let mut extra_bufs: Vec<String> = Vec::with_capacity(count);
+    for n in note_slice {
+        let lyric = CStr::from_ptr(n.lyric.as_ptr() as *const c_char)
+            .to_string_lossy()
+            .into_owned();
+        lyric_bufs.push(lyric);
+        let off = n.extras_off as usize;
+        let len = n.extras_len as usize;
+        let text = blob
+            .get(off..off.saturating_add(len))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        extra_bufs.push(text);
+    }
+
+    let outs: Vec<crate::ust::UstNoteOut> = note_slice
+        .iter()
+        .enumerate()
+        .map(|(i, n)| crate::ust::UstNoteOut {
+            start_tick: n.start_tick as u64,
+            length_ticks: n.length_ticks as u64,
+            note_num: n.note_num,
+            lyric: &lyric_bufs[i],
+            extras: &extra_bufs[i],
+        })
+        .collect();
+
+    let text = crate::ust::write_ust(&outs, tempo, "");
+    match std::fs::write(&path, text.as_bytes()) {
+        Ok(()) => {
+            set_last_error("");
+            NF_OK
+        }
+        Err(e) => {
+            set_last_error(&format!("nanofish_save_ust: {e}"));
+            NF_ERR_IO
+        }
+    }
+}
+
+/// 跨语言 oto 条目（定长字符串，方便宿主直接映射）。
+#[repr(C)]
+#[derive(Debug)]
+pub struct NfOtoEntry {
+    pub alias: [u8; 64],
+    pub wav: [u8; 128],
+    pub offset_ms: f32,
+    pub consonant_ms: f32,
+    pub cutoff_ms: f32,
+    pub preutterance_ms: f32,
+    pub overlap_ms: f32,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct NfOtoBank {
+    pub entries: *mut NfOtoEntry,
+    pub count: usize,
+    pub capacity: usize,
+}
+
+impl NfOtoBank {
+    const fn empty() -> Self {
+        Self {
+            entries: std::ptr::null_mut(),
+            count: 0,
+            capacity: 0,
+        }
+    }
+}
+
+fn copy_fixed<const N: usize>(text: &str) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(N - 1);
+    buf[..len].copy_from_slice(&bytes[..len]);
+    buf
+}
+
+/// 读取 oto.ini，把条目扁平化交给宿主；成功后必须调用 [`nanofish_free_oto`]。
+///
+/// # Safety
+/// `path` 必须是 NUL 结尾 UTF-8；`out` 必须可写。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_load_oto(
+    path: *const c_char,
+    out: *mut NfOtoBank,
+) -> i32 {
+    if path.is_null() || out.is_null() {
+        set_last_error("nanofish_load_oto: null pointer");
+        return NF_ERR_NULL_POINTER;
+    }
+    let path = CStr::from_ptr(path).to_string_lossy().into_owned();
+    match crate::oto::OtoBank::load(&path) {
+        Ok(bank) => {
+            let mut entries: Vec<NfOtoEntry> = bank
+                .entries
+                .iter()
+                .map(|e| NfOtoEntry {
+                    alias: copy_fixed(&e.alias),
+                    wav: copy_fixed(&e.wav),
+                    offset_ms: e.offset_ms,
+                    consonant_ms: e.consonant_ms,
+                    cutoff_ms: e.cutoff_ms,
+                    preutterance_ms: e.preutterance_ms,
+                    overlap_ms: e.overlap_ms,
+                })
+                .collect();
+            let data = NfOtoBank {
+                entries: entries.as_mut_ptr(),
+                count: entries.len(),
+                capacity: entries.capacity(),
+            };
+            std::mem::forget(entries);
+            *out = data;
+            set_last_error("");
+            NF_OK
+        }
+        Err(e) => {
+            set_last_error(&format!("nanofish_load_oto: {e}"));
+            NF_ERR_IO
+        }
+    }
+}
+
+/// # Safety
+/// `bank` 必须来自一次成功的 `nanofish_load_oto`，且不能重复释放。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_free_oto(bank: *mut NfOtoBank) {
+    if bank.is_null() {
+        return;
+    }
+    let entries = (*bank).entries;
+    if !entries.is_null() {
+        drop(Vec::from_raw_parts(entries, (*bank).count, (*bank).capacity));
+    }
+    *bank = NfOtoBank::empty();
+}
+
+/// 跨语言音符（定长歌词，避免字符串生命周期问题）。
+#[repr(C)]
+#[derive(Debug)]
+pub struct NfNote {
+    pub start_tick: u32,
+    pub length_ticks: u32,
+    pub note_num: i32,
+    /// bit0 = 休止符
+    pub flags: u32,
+    /// 附加字段（原始 `key=value` 行）在 extras blob 中的偏移
+    pub extras_off: u32,
+    pub extras_len: u32,
+    /// UTF-8，NUL 结尾；超长会截断
+    pub lyric: [u8; 64],
+}
+
+/// UST 加载结果：音符数组由 Rust 分配，宿主读取后调用 [`nanofish_free_ust`]。
+#[repr(C)]
+#[derive(Debug)]
+pub struct NfUstData {
+    pub notes: *mut NfNote,
+    pub note_count: usize,
+    pub capacity: usize,
+    pub tempo: f32,
+    /// 所有音符的附加行拼接在一起（UTF-8）
+    pub extras: *mut u8,
+    pub extras_len: usize,
+    pub extras_capacity: usize,
+}
+
+impl NfUstData {
+    const fn empty() -> Self {
+        Self {
+            notes: std::ptr::null_mut(),
+            note_count: 0,
+            capacity: 0,
+            tempo: 120.0,
+            extras: std::ptr::null_mut(),
+            extras_len: 0,
+            extras_capacity: 0,
+        }
+    }
+}
+
+/// 读取并解析 UST，把音符扁平化交给宿主。
+///
+/// # Safety
+/// `path` 必须是合法的 NUL 结尾 UTF-8 字符串；`out` 必须可写。
+/// 成功后宿主必须调用 [`nanofish_free_ust`]。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_load_ust(path: *const c_char, out: *mut NfUstData) -> i32 {
+    if path.is_null() || out.is_null() {
+        set_last_error("nanofish_load_ust: null pointer");
+        return NF_ERR_NULL_POINTER;
+    }
+    let path = CStr::from_ptr(path).to_string_lossy().into_owned();
+    match crate::ust::UstProject::load(&path) {
+        Ok(project) => {
+            let mut extras_blob: Vec<u8> = Vec::new();
+            let mut notes: Vec<NfNote> = project
+                .notes
+                .iter()
+                .map(|n| {
+                    let mut lyric = [0u8; 64];
+                    let bytes = n.lyric.as_bytes();
+                    let len = bytes.len().min(lyric.len() - 1);
+                    lyric[..len].copy_from_slice(&bytes[..len]);
+
+                    // 保留除"由写出行生成"之外的所有原始字段
+                    let mut extras = String::new();
+                    for line in &n.raw_lines {
+                        let key = line.split('=').next().unwrap_or("").trim();
+                        if matches!(
+                            key,
+                            "Length" | "Delta" | "Duration" | "Lyric" | "NoteNum" | "Tempo"
+                        ) {
+                            continue;
+                        }
+                        extras.push_str(line);
+                        extras.push('\n');
+                    }
+                    let off = extras_blob.len() as u32;
+                    extras_blob.extend_from_slice(extras.as_bytes());
+
+                    NfNote {
+                        start_tick: n.start_tick as u32,
+                        length_ticks: n.length_ticks as u32,
+                        note_num: n.note_num,
+                        flags: u32::from(n.is_rest()),
+                        extras_off: off,
+                        extras_len: extras.len() as u32,
+                        lyric,
+                    }
+                })
+                .collect();
+
+            let mut extras_blob = extras_blob;
+            let data = NfUstData {
+                notes: notes.as_mut_ptr(),
+                note_count: notes.len(),
+                capacity: notes.capacity(),
+                tempo: project.settings.tempo,
+                extras: extras_blob.as_mut_ptr(),
+                extras_len: extras_blob.len(),
+                extras_capacity: extras_blob.capacity(),
+            };
+            std::mem::forget(notes);
+            std::mem::forget(extras_blob);
+            *out = data;
+            set_last_error("");
+            NF_OK
+        }
+        Err(e) => {
+            set_last_error(&format!("nanofish_load_ust: {e}"));
+            NF_ERR_IO
+        }
+    }
+}
+
+/// 释放 [`nanofish_load_ust`] 返回的数组并把结构体清零。
+///
+/// # Safety
+/// `data` 必须来自一次成功的 `nanofish_load_ust`，且不能重复释放。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_free_ust(data: *mut NfUstData) {
+    if data.is_null() {
+        return;
+    }
+    let notes = (*data).notes;
+    if !notes.is_null() {
+        drop(Vec::from_raw_parts(notes, (*data).note_count, (*data).capacity));
+    }
+    let extras = (*data).extras;
+    if !extras.is_null() {
+        drop(Vec::from_raw_parts(extras, (*data).extras_len, (*data).extras_capacity));
+    }
+    *data = NfUstData::empty();
+}
+
 /// 计算样本有效值（RMS）；宿主可借此验证 `Span` 映射的内容与 Rust 端一致。
 ///
 /// # Safety
@@ -215,6 +671,80 @@ mod tests {
         let p = nanofish_version();
         let v = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
         assert_eq!(v, crate::VERSION);
+    }
+
+    #[test]
+    fn loads_ust_and_frees() {
+        let path = std::ffi::CString::new("tests/data/handshake.ust").unwrap();
+        let mut data = NfUstData::empty();
+        let rc = unsafe { nanofish_load_ust(path.as_ptr(), &mut data) };
+        assert_eq!(rc, NF_OK);
+        assert_eq!(data.note_count, 4);
+        assert!((data.tempo - 132.0).abs() < 0.01);
+        let notes = unsafe { std::slice::from_raw_parts(data.notes, data.note_count) };
+        assert_eq!(notes[0].start_tick, 0);
+        assert_eq!(notes[0].length_ticks, 480);
+        assert_eq!(notes[0].note_num, 60);
+        assert_eq!(notes[1].flags & 1, 0);
+        assert_eq!(notes[2].flags & 1, 1, "第三个音符是休止符");
+        let lyric = unsafe { CStr::from_ptr(notes[0].lyric.as_ptr() as *const c_char) };
+        assert_eq!(lyric.to_str().unwrap(), "か");
+        unsafe { nanofish_free_ust(&mut data) };
+        assert!(data.notes.is_null() && data.note_count == 0);
+    }
+
+    #[test]
+    fn save_roundtrip_keeps_advanced_fields() {
+        let src = CString::new("tests/data/handshake.ust").unwrap();
+        let mut data = NfUstData::empty();
+        assert_eq!(unsafe { nanofish_load_ust(src.as_ptr(), &mut data) }, NF_OK);
+
+        let out = CString::new("/tmp/nanofish-roundtrip.ust").unwrap();
+        let rc = unsafe {
+            nanofish_save_ust(
+                out.as_ptr(),
+                data.tempo,
+                data.notes,
+                data.note_count,
+                data.extras,
+                data.extras_len,
+            )
+        };
+        assert_eq!(rc, NF_OK);
+        unsafe { nanofish_free_ust(&mut data) };
+
+        let back = crate::ust::UstProject::load("/tmp/nanofish-roundtrip.ust").expect("reload");
+        assert_eq!(back.notes.len(), 4);
+        assert_eq!(back.notes[0].lyric, "か");
+        assert!(back.notes[1].pitch.is_some(), "PBS 丢失");
+        assert!(back.notes[3].envelope.is_some(), "Envelope 丢失");
+        assert!(back.notes[3].vibrato.is_some(), "VBR 丢失");
+    }
+
+    #[test]
+    fn loads_oto_entries() {
+        let path = std::ffi::CString::new("tests/data/oto.ini").unwrap();
+        let mut bank = NfOtoBank::empty();
+        let rc = unsafe { nanofish_load_oto(path.as_ptr(), &mut bank) };
+        assert_eq!(rc, NF_OK);
+        assert_eq!(bank.count, 7);
+        let entries = unsafe { std::slice::from_raw_parts(bank.entries, bank.count) };
+        let alias = unsafe { CStr::from_ptr(entries[0].alias.as_ptr() as *const c_char) };
+        assert_eq!(alias.to_str().unwrap(), "- か");
+        assert!((entries[0].offset_ms - 700.0).abs() < 0.01);
+        let wav = unsafe { CStr::from_ptr(entries[0].wav.as_ptr() as *const c_char) };
+        assert_eq!(wav.to_str().unwrap(), "か.wav");
+        unsafe { nanofish_free_oto(&mut bank) };
+        assert!(bank.entries.is_null());
+    }
+
+    #[test]
+    fn load_ust_reports_missing_file() {
+        let path = std::ffi::CString::new("tests/data/nope.ust").unwrap();
+        let mut data = NfUstData::empty();
+        let rc = unsafe { nanofish_load_ust(path.as_ptr(), &mut data) };
+        assert_eq!(rc, NF_ERR_IO);
+        assert!(data.notes.is_null());
     }
 
     #[test]

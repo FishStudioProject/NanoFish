@@ -11,6 +11,7 @@ pub mod dsp;
 pub mod render;
 pub mod ffi;
 pub mod oto;
+pub mod player;
 pub mod text;
 pub mod wav;
 pub mod ust;

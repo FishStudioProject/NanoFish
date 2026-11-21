@@ -139,6 +139,11 @@ where
         rendered.resize(target_len, 0.0);
         rendered.truncate(target_len);
 
+        // UST 的音量包络（Envelope）
+        if let Some(env) = &note.envelope {
+            apply_envelope(&mut rendered, env);
+        }
+
         // 交界处按 oto overlap 做汉宁淡入淡出，近似 UTAU 的交叉淡化
         let fade = (ms(entry.overlap_ms).max(0) as usize).min(rendered.len() / 2);
         apply_edges(&mut rendered, fade);
@@ -165,6 +170,41 @@ where
         }
     }
     out
+}
+
+/// 应用 UST 的 `Envelope`：`p1,p2,p3,v1,v2,v3,v4`。
+///
+/// 采用常见的 ADSR 解读：从 (0, v1) 保持到 p1，在 p2 到达 v2，
+/// 保持到 p3 的 v3，再在结尾衰减到 v4；p/v 都是 0..100 的百分比。
+/// UTAU 对这个字段的实现有多个流派，这里选择最常见的一种并保持可预测。
+fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope) {
+    if buf.is_empty() {
+        return;
+    }
+    let len = buf.len() as f32;
+    let clamp_pct = |v: f32| (v / 100.0).clamp(0.0, 1.0);
+    let p1 = clamp_pct(env.p1);
+    let p2 = clamp_pct(env.p2).max(p1);
+    let p3 = clamp_pct(env.p3).max(p2);
+    let v = |x: f32| (x / 100.0).clamp(0.0, 4.0);
+
+    for (i, sample) in buf.iter_mut().enumerate() {
+        let t = i as f32 / len;
+        let gain = if t <= p1 {
+            v(env.v1)
+        } else if t <= p2 {
+            lerp(v(env.v1), v(env.v2), (t - p1) / (p2 - p1).max(1e-6))
+        } else if t <= p3 {
+            lerp(v(env.v2), v(env.v3), (t - p2) / (p3 - p2).max(1e-6))
+        } else {
+            lerp(v(env.v3), v(env.v4), (t - p3) / (1.0 - p3).max(1e-6))
+        };
+        *sample *= gain;
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
 }
 
 /// 汉宁窗淡入淡出（`fade = 0` 时不做处理）。
@@ -257,6 +297,32 @@ NoteNum=72
         assert_eq!(out.skipped_notes, 2);
         assert_eq!(out.warnings.len(), 2);
         assert!(out.samples.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn envelope_shapes_amplitude() {
+        let ust = "\
+[#0000]
+Length=480
+Lyric=a
+NoteNum=60
+Envelope=0,5,35,0,100,100,0
+";
+        let project = UstProject::parse(ust).unwrap();
+        let bank = OtoBank::parse(OTO);
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some(tone(220.0, 48_000, 1.0))
+        });
+        assert_eq!(out.rendered_notes, 1);
+        let n = out.samples.len();
+        // 起音处 v1 = 0
+        assert!(out.samples[0].abs() < 0.02, "head = {}", out.samples[0]);
+        // 中段（5%~35% 之后）保持 100%
+        let mid = &out.samples[n / 4..n / 2];
+        let rms = (mid.iter().map(|s| s * s).sum::<f32>() / mid.len() as f32).sqrt();
+        assert!(rms > 0.1, "mid rms = {rms}");
+        // 结尾 v4 = 0
+        assert!(out.samples[n - 1].abs() < 0.02, "tail = {}", out.samples[n - 1]);
     }
 
     #[test]

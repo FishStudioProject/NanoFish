@@ -148,6 +148,7 @@ pub unsafe extern "C" fn nanofish_free_audio(out: *mut NfAudioBuffer) {
 ///
 /// # Safety
 /// 指针由 [`nanofish_player_destroy`] 释放。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub extern "C" fn nanofish_player_create(sample_rate: u32, channels: u16) -> *mut crate::player::Player {
     match crate::player::Player::new(sample_rate, channels, 500) {
@@ -160,6 +161,7 @@ pub extern "C" fn nanofish_player_create(sample_rate: u32, channels: u16) -> *mu
 ///
 /// # Safety
 /// `player` 必须来自 `nanofish_player_create`；`data` 至少 `frames * channels` 个 f32。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_player_push(
     player: *mut crate::player::Player,
@@ -177,6 +179,7 @@ pub unsafe extern "C" fn nanofish_player_push(
 
 /// # Safety
 /// `player` 必须来自 `nanofish_player_create`。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_player_start(player: *mut crate::player::Player) -> i32 {
     if player.is_null() {
@@ -187,6 +190,7 @@ pub unsafe extern "C" fn nanofish_player_start(player: *mut crate::player::Playe
 
 /// # Safety
 /// `player` 必须来自 `nanofish_player_create`。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_player_stop(player: *mut crate::player::Player) {
     if !player.is_null() {
@@ -196,6 +200,7 @@ pub unsafe extern "C" fn nanofish_player_stop(player: *mut crate::player::Player
 
 /// # Safety
 /// `player` 必须来自 `nanofish_player_create`，且只能调用一次。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_player_destroy(player: *mut crate::player::Player) {
     if !player.is_null() {
@@ -207,6 +212,7 @@ pub unsafe extern "C" fn nanofish_player_destroy(player: *mut crate::player::Pla
 ///
 /// # Safety
 /// `player` 必须来自 `nanofish_player_create`。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_player_position(player: *const crate::player::Player) -> u64 {
     if player.is_null() {
@@ -219,6 +225,7 @@ pub unsafe extern "C" fn nanofish_player_position(player: *const crate::player::
 ///
 /// # Safety
 /// `player` 必须来自 `nanofish_player_create`。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_player_queued(player: *const crate::player::Player) -> u32 {
     if player.is_null() {
@@ -231,6 +238,7 @@ pub unsafe extern "C" fn nanofish_player_queued(player: *const crate::player::Pl
 ///
 /// # Safety
 /// `player` 必须来自 `nanofish_player_create`。
+#[cfg(feature = "audio")]
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_player_is_null(player: *const crate::player::Player) -> i32 {
     if player.is_null() {

@@ -1,4 +1,7 @@
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_AUDIO").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-changed=src/audio_shim.c");
     println!("cargo:rerun-if-changed=third_party/miniaudio.h");
 

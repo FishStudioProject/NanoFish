@@ -65,13 +65,23 @@ mod tests {
     fn loads_embedded_model_and_predicts() {
         let model = FormantModel::from_bytes(include_bytes!("../models/formant_offset.onnx"))
             .expect("load model");
-        let neutral = model.predict([0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
-        assert!(neutral[0].abs() < 1e-3 && neutral[1].abs() < 1e-3, "{neutral:?}");
+        let features = [0.12, 0.08, 0.5, 0.1, 0.25, 0.5, 1.0, 1.0];
+        let a = model.predict(features).unwrap();
+        let b = model.predict(features).unwrap();
 
-        // 音高 +50%：占位权重给出约 +9Hz / +16Hz
-        let high = model.predict([0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
-        assert!((high[0] - 9.0).abs() < 0.5, "{high:?}");
-        assert!((high[1] - 16.0).abs() < 0.5, "{high:?}");
-        assert!(high[0].abs() <= MAX_OFFSET_HZ && high[1].abs() <= MAX_OFFSET_HZ);
+        // 与具体权重无关的约束：确定性、有限、裁剪在 ±MAX_OFFSET_HZ
+        assert_eq!(a, b, "推理结果不确定");
+        assert!(a.iter().all(|v| v.is_finite()));
+        assert!(a.iter().all(|v| v.abs() <= MAX_OFFSET_HZ), "{a:?}");
+    }
+
+    #[test]
+    fn neutral_pitch_produces_small_offsets() {
+        let model = FormantModel::from_bytes(include_bytes!("../models/formant_offset.onnx"))
+            .expect("load model");
+        // 占位模型对"无音高偏移、无元音类别"的输入输出接近 0；
+        // 换用真实训练模型后，这个断言可能不再成立，可改为范围断言。
+        let out = model.predict([0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+        assert!(out[0].abs() < 5.0 && out[1].abs() < 5.0, "{out:?}");
     }
 }

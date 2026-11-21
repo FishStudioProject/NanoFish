@@ -1,0 +1,13 @@
+[#VERSION]
+UST Version1.2
+[#SETTING]
+Tempo=120.00
+ProjectName=シフトジス
+[#0000]
+Length=480
+Lyric=あ
+NoteNum=60
+[#0001]
+Length=480
+Lyric=い
+NoteNum=62

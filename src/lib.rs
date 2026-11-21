@@ -7,7 +7,16 @@
 //!   全程不复制。
 
 pub mod audio;
+pub mod dsp;
+pub mod render;
 pub mod ffi;
+pub mod oto;
+pub mod text;
+pub mod wav;
+pub mod ust;
 
 /// 引擎语义版本号。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub use oto::{OtoBank, OtoEntry};
+pub use ust::{PitchBend, UstNote, UstProject, UstSettings};

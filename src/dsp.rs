@@ -1,0 +1,613 @@
+//! Phase 1.2：TD-PSOLA 变调 / 时间拉伸 + 汉宁窗交叉淡化。
+//!
+//! 设计取舍：
+//! * 不用 C++ 库，纯 Rust，方便 `cargo-ndk` 交叉编译到 Android；
+//! * 用自相关做基频估计，浊音按周期取 2 个周期的汉宁窗颗粒；
+//! * 合成颗粒按 `period / pitch_ratio` 的间隔叠加，`weight` 归一化保证
+//!   不同重叠量下音量一致（50% 重叠时汉宁窗平方和本来就接近常数）。
+
+/// 变调 + 时间拉伸参数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResampleParams {
+    /// 频率倍率：2.0 = 升八度，0.5 = 降八度。
+    pub pitch_ratio: f32,
+    /// 时长倍率：2.0 = 拉长一倍。
+    pub time_ratio: f32,
+    pub sample_rate: u32,
+}
+
+impl Default for ResampleParams {
+    fn default() -> Self {
+        Self {
+            pitch_ratio: 1.0,
+            time_ratio: 1.0,
+            sample_rate: 48_000,
+        }
+    }
+}
+
+const MIN_F0: f32 = 70.0;
+const MAX_F0: f32 = 1_000.0;
+const FRAME_SECONDS: f32 = 0.04;
+const HOP_SECONDS: f32 = 0.01;
+/// 相关系数低于该值视为清音/静音，用固定 5ms 周期。
+const VOICED_THRESHOLD: f32 = 0.35;
+const UNVOICED_PERIOD_SECONDS: f32 = 0.005;
+
+/// 一个分析标记：采样点位置 + 该处周期（采样点）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mark {
+    pos: usize,
+    period: f32,
+}
+
+/// TD-PSOLA 主体。
+///
+/// * `pitch_ratio` 只改音高；
+/// * `time_ratio` 只改时长；
+/// * 两者同时生效时按比例各自独立。
+pub fn psola(input: &[f32], params: ResampleParams) -> Vec<f32> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let sr = params.sample_rate.max(8_000);
+    let pitch_ratio = sanitize_ratio(params.pitch_ratio);
+    let time_ratio = sanitize_ratio(params.time_ratio);
+
+    // 恒等变换走快路径，避免无谓的颗粒处理（也保证逐样本一致）。
+    if (pitch_ratio - 1.0).abs() < 1e-4 && (time_ratio - 1.0).abs() < 1e-4 {
+        return input.to_vec();
+    }
+
+    // 先把时长拉到 time*pitch，再重采样 pitch 倍：重采样同时把时长压回去、
+    // 把音高乘上 pitch。时间缩放用 WSOLA（带相似度对齐），大倍率压缩时比
+    // 固定周期的 TD-PSOLA 稳定得多。
+    let stretched = wsola_time_stretch(input, time_ratio * pitch_ratio, sr);
+    if (pitch_ratio - 1.0).abs() < 1e-4 {
+        stretched
+    } else {
+        resample_linear(&stretched, pitch_ratio)
+    }
+}
+
+/// WSOLA：固定帧长 + 相似度对齐的 overlap-add，只改时长不动音高。
+///
+/// 每次在"理论上的下一个分析帧"附近 ±5ms 搜索与上一帧最相似的波形，
+/// 这样即使大倍率压缩、音源有颤音，相邻帧的相位也能对齐。
+pub fn wsola_time_stretch(input: &[f32], ratio: f32, sr: u32) -> Vec<f32> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let sr = sr.max(8_000);
+    let ratio = sanitize_ratio(ratio);
+    let out_len = ((input.len() as f64 * ratio as f64).round() as usize).max(1);
+
+    let frame = ((sr as f32 * 0.03) as usize).min(input.len()).max(64);
+    let hop_out = (frame / 2).max(1);
+    let hop_in = ((hop_out as f64 / ratio as f64).round() as usize).max(1);
+    let search = ((sr as f32 * 0.005) as usize).max(8);
+    let sim = (frame / 2).max(16);
+
+    // 周期汉宁窗，50% 重叠时窗和恒为 1
+    let window: Vec<f32> = (0..frame)
+        .map(|k| 0.5 - 0.5 * (std::f32::consts::TAU * k as f32 / frame as f32).cos())
+        .collect();
+
+    let mut out = vec![0.0f32; out_len];
+    let mut weight = vec![0.0f32; out_len];
+    let mut prev_in = 0usize;
+    let mut out_pos = 0usize;
+
+    while out_pos + frame <= out_len {
+        let target = prev_in + hop_in;
+        let natural = prev_in + hop_out;
+        let best = best_match(input, target, natural, search, sim);
+
+        for k in 0..frame {
+            let dst = out_pos + k;
+            if dst >= out_len {
+                break;
+            }
+            let src = best + k;
+            if src >= input.len() {
+                break;
+            }
+            let w = window[k];
+            out[dst] += input[src] * w;
+            weight[dst] += w;
+        }
+
+        prev_in = best;
+        out_pos += hop_out;
+    }
+
+    for (o, w) in out.iter_mut().zip(weight.iter()) {
+        if *w > 1e-4 {
+            *o /= *w;
+        }
+    }
+    out
+}
+
+/// 在 `target ± search` 里找与 `natural` 处波形最相似的位置。
+fn best_match(input: &[f32], target: usize, natural: usize, search: usize, sim: usize) -> usize {
+    if natural + sim > input.len() {
+        return target.min(input.len().saturating_sub(1));
+    }
+    let lo = target.saturating_sub(search);
+    let hi = (target + search).min(input.len().saturating_sub(sim));
+    if lo >= hi {
+        return lo;
+    }
+
+    let mut best = lo;
+    let mut best_corr = f64::MIN;
+    let step = 2; // 2 采样点一步，够用且省一半计算
+    let mut cand = lo;
+    while cand <= hi {
+        let corr = norm_corr(input, natural, cand, sim);
+        if corr > best_corr {
+            best_corr = corr;
+            best = cand;
+        }
+        cand += step;
+    }
+    best
+}
+
+/// 只用 TD-PSOLA 改时长、不动音高（保留作对比与近 1.0 倍率的场景）。
+pub fn time_stretch(input: &[f32], ratio: f32, sr: u32) -> Vec<f32> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let sr = sr.max(8_000);
+    let ratio = sanitize_ratio(ratio);
+    let out_len = ((input.len() as f64 * ratio as f64).round() as usize).max(1);
+    let track = f0_track(input, sr);
+    let marks = analysis_marks(input, &track, sr);
+    if marks.is_empty() {
+        return vec![0.0; out_len];
+    }
+
+    let time_map = out_len as f64 / input.len() as f64;
+    let mut out = vec![0.0f32; out_len];
+    let mut weight = vec![0.0f32; out_len];
+
+    let mut t_out = 0.0f64;
+    let mut guard = 0usize;
+    let max_grains = out_len * 4 + 16;
+    // 上一个合成颗粒的源位置：用它做相位对齐，避免颗粒之间相位漂移
+    let mut prev_src: Option<usize> = None;
+
+    while t_out < out_len as f64 && guard < max_grains {
+        guard += 1;
+        let t_in = (t_out / time_map) as f32;
+        let mark = nearest_mark(&marks, t_in);
+        let period = mark.period.max(2.0);
+        let half = period;
+
+        // 在 ±半周期内找与上一颗粒波形相关度最高的位置（波形相似度对齐）。
+        let center = match prev_src {
+            None => mark.pos,
+            Some(prev) => align_to_previous(input, prev, mark.pos, period),
+        };
+        prev_src = Some(center);
+
+        // 颗粒以源位置 mark.pos 为中心读取，放到输出位置 t_out。
+        let grain_len = (half * 2.0).round() as usize;
+        if grain_len >= 4 {
+            let src_start = center as f64 - half as f64;
+            let out_start = t_out - half as f64;
+            add_grain(
+                &mut out,
+                &mut weight,
+                input,
+                src_start,
+                out_start,
+                grain_len,
+            );
+        }
+        let step = period as f64;
+        t_out += step.max(1.0);
+    }
+
+    for (o, w) in out.iter_mut().zip(weight.iter()) {
+        if *w > 1e-4 {
+            *o /= *w;
+        }
+    }
+    out
+}
+
+/// 线性插值重采样：`ratio = 2.0` 时长减半、音高翻倍。
+///
+/// TODO(Phase 1.3)：降采样现在没有抗混叠滤波，后续换成窗口化 sinc。
+pub fn resample_linear(input: &[f32], ratio: f32) -> Vec<f32> {
+    let ratio = sanitize_ratio(ratio);
+    if (ratio - 1.0).abs() < 1e-6 {
+        return input.to_vec();
+    }
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let out_len = ((input.len() as f64 / ratio as f64).round() as usize).max(1);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        out.push(sample_at(input, i as f64 * ratio as f64));
+    }
+    out
+}
+
+fn sanitize_ratio(r: f32) -> f32 {
+    if r.is_finite() && r > 0.0 {
+        r.clamp(0.04, 32.0)
+    } else {
+        1.0
+    }
+}
+
+/// 在 `[base - period/2, base + period/2]` 内找与 `prev` 处波形最相似的位置。
+///
+/// 纯 PSOLA 依赖"颗粒都以基音标记为中心"来保证相位一致；真实嗓音有颤音、
+/// 标记检测有抖动，累加几次后相位就散了。这里用一段波形的归一化互相关把
+/// 每个新颗粒"钉"到上一颗粒的相位上。
+fn align_to_previous(input: &[f32], prev: usize, base: usize, period: f32) -> usize {
+    let win = ((period as usize) / 2).clamp(32, 512);
+    if prev + win >= input.len() {
+        return base;
+    }
+    let search = (period / 2.0) as isize;
+    let base_i = base as isize;
+    let mut best_pos = base;
+    let mut best_corr = -1.0f64;
+
+    for d in -search..=search {
+        let cand = base_i + d;
+        if cand < 0 || cand as usize + win >= input.len() {
+            continue;
+        }
+        let corr = norm_corr(input, prev, cand as usize, win);
+        if corr > best_corr {
+            best_corr = corr;
+            best_pos = cand as usize;
+        }
+    }
+    best_pos
+}
+
+fn norm_corr(input: &[f32], i: usize, j: usize, n: usize) -> f64 {
+    if i + n > input.len() || j + n > input.len() {
+        return -1.0;
+    }
+    let (mut num, mut e1, mut e2) = (0.0f64, 0.0f64, 0.0f64);
+    for k in 0..n {
+        let a = input[i + k] as f64;
+        let b = input[j + k] as f64;
+        num += a * b;
+        e1 += a * a;
+        e2 += b * b;
+    }
+    let denom = (e1 * e2).sqrt();
+    if denom < 1e-9 { 0.0 } else { num / denom }
+}
+
+/// 把源区间 `[src_center - half, src_center + half)` 乘汉宁窗，叠加到
+/// 输出 `[out_center - half, out_center + half)`，同时累加窗权重。
+#[allow(clippy::too_many_arguments)]
+fn add_grain(
+    out: &mut [f32],
+    weight: &mut [f32],
+    input: &[f32],
+    src_center: f64,
+    out_center: f64,
+    grain_len: usize,
+) {
+    let half = grain_len as f64 / 2.0;
+    let src_start = src_center - half;
+    let out_start = out_center - half;
+    let n = grain_len as f64;
+
+    for k in 0..grain_len {
+        let src = src_start + k as f64;
+        if src < 0.0 || src >= input.len() as f64 {
+            continue;
+        }
+        let dst_f = out_start + k as f64;
+        if dst_f < 0.0 {
+            continue;
+        }
+        let dst = dst_f as usize;
+        if dst >= out.len() {
+            continue;
+        }
+        // 周期汉宁窗
+        let w = 0.5 - 0.5 * (std::f64::consts::TAU * k as f64 / n).cos();
+        let s = sample_at(input, src) as f64;
+        out[dst] += (s * w) as f32;
+        weight[dst] += w as f32;
+    }
+}
+
+/// 线性插值读取（源可能是分数位置）。
+fn sample_at(input: &[f32], pos: f64) -> f32 {
+    let i = pos.floor() as isize;
+    let frac = (pos - i as f64) as f32;
+    let a = input.get(i.max(0) as usize).copied().unwrap_or(0.0);
+    let b = input.get((i + 1).max(0) as usize).copied().unwrap_or(0.0);
+    a + (b - a) * frac
+}
+
+fn f0_track(input: &[f32], sr: u32) -> Vec<f32> {
+    let frame = ((sr as f32 * FRAME_SECONDS) as usize).max(64);
+    let hop = ((sr as f32 * HOP_SECONDS) as usize).max(1);
+    let min_lag = (sr as f32 / MAX_F0).max(2.0) as usize;
+    let max_lag = (sr as f32 / MIN_F0) as usize;
+
+    let mut track = Vec::new();
+    let mut start = 0usize;
+    while start < input.len() {
+        let end = (start + frame).min(input.len());
+        let f0 = estimate_f0_in(&input[start..end], sr, min_lag, max_lag)
+            .unwrap_or(1.0 / UNVOICED_PERIOD_SECONDS);
+        track.push(f0);
+        if end == input.len() {
+            break;
+        }
+        start += hop;
+    }
+    if track.is_empty() {
+        track.push(1.0 / UNVOICED_PERIOD_SECONDS);
+    }
+
+    // 5 点中值滤波，去掉八度跳变与颤音造成的毛刺（代价是起音处略钝）。
+    let mut smoothed = track.clone();
+    let n = track.len();
+    if n >= 5 {
+        for i in 2..n - 2 {
+            let mut w = [track[i - 2], track[i - 1], track[i], track[i + 1], track[i + 2]];
+            w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            smoothed[i] = w[2];
+        }
+    } else if n >= 3 {
+        for i in 1..n - 1 {
+            let mut w = [track[i - 1], track[i], track[i + 1]];
+            w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            smoothed[i] = w[1];
+        }
+    }
+    smoothed
+}
+
+fn analysis_marks(input: &[f32], track: &[f32], sr: u32) -> Vec<Mark> {
+    let mut marks = Vec::new();
+    let hop = ((sr as f32 * HOP_SECONDS) as usize).max(1);
+    let min_period = (sr as f32 / MAX_F0).max(2.0);
+    let max_period = sr as f32 / MIN_F0;
+
+    let mut pos = 0.0f64;
+    while (pos as usize) < input.len() {
+        let idx = ((pos as usize) / hop).min(track.len() - 1);
+        let period = (sr as f32 / track[idx]).clamp(min_period, max_period);
+
+        // 把标记吸附到最近的波形峰值（±1/4 周期内）：颤音会让"按周期累加"的
+        // 标记逐渐偏离真实声门脉冲，颗粒相位一乱，叠加出来就成了噪声。
+        let search = (period * 0.25) as isize;
+        let base = pos as isize;
+        let mut best_pos = base;
+        let mut best_amp = f32::MIN;
+        for d in -search..=search {
+            let i = base + d;
+            if i < 0 || i as usize >= input.len() {
+                continue;
+            }
+            let amp = input[i as usize].abs();
+            if amp > best_amp {
+                best_amp = amp;
+                best_pos = i;
+            }
+        }
+
+        marks.push(Mark {
+            pos: best_pos.max(0) as usize,
+            period,
+        });
+        pos = best_pos as f64 + period as f64;
+    }
+    marks
+}
+
+fn nearest_mark(marks: &[Mark], pos: f32) -> Mark {
+    let target = pos.max(0.0) as usize;
+    match marks.binary_search_by_key(&target, |m| m.pos) {
+        Ok(i) => marks[i],
+        Err(i) => {
+            if i == 0 {
+                marks[0]
+            } else if i >= marks.len() {
+                marks[marks.len() - 1]
+            } else if target - marks[i - 1].pos <= marks[i].pos - target {
+                marks[i - 1]
+            } else {
+                marks[i]
+            }
+        }
+    }
+}
+
+/// 对单帧做归一化自相关，返回基频估计（Hz）。
+fn estimate_f0_in(frame: &[f32], sr: u32, min_lag: usize, max_lag: usize) -> Option<f32> {
+    let n = frame.len();
+    if n < max_lag + min_lag || n < 32 {
+        return None;
+    }
+    let energy: f64 = frame.iter().map(|s| (*s as f64) * (*s as f64)).sum();
+    if energy < 1e-6 {
+        return None; // 静音
+    }
+
+    let upper = max_lag.min(n / 2);
+    if upper <= min_lag {
+        return None;
+    }
+
+    let mut corr = vec![0.0f64; upper + 2];
+    for lag in min_lag..=upper {
+        let mut num = 0.0f64;
+        let mut e1 = 0.0f64;
+        let mut e2 = 0.0f64;
+        for i in 0..(n - lag) {
+            let a = frame[i] as f64;
+            let b = frame[i + lag] as f64;
+            num += a * b;
+            e1 += a * a;
+            e2 += b * b;
+        }
+        let denom = (e1 * e2).sqrt();
+        corr[lag] = if denom < 1e-9 { 0.0 } else { num / denom };
+    }
+
+    let best = corr[min_lag..=upper].iter().fold(0.0f64, |m, c| m.max(*c));
+    if best < VOICED_THRESHOLD as f64 {
+        return None;
+    }
+
+    // 纯周期信号在 2/3/4 倍周期处相关度同样接近 1，直接取全局最大值会把
+    // 基频判低（220Hz 会被读成 73Hz）。取第一个达到 85% 峰值的局部极大值。
+    let threshold = best * 0.85;
+    for lag in (min_lag + 1)..upper {
+        if corr[lag] >= threshold && corr[lag] >= corr[lag - 1] && corr[lag] >= corr[lag + 1] {
+            return Some(sr as f32 / lag as f32);
+        }
+    }
+    Some(sr as f32 / min_lag as f32)
+}
+
+/// 公开的基频估计，供测试与调试使用（取整段的自相关峰值）。
+pub fn estimate_f0(input: &[f32], sr: u32) -> Option<f32> {
+    let min_lag = (sr as f32 / MAX_F0).max(2.0) as usize;
+    let max_lag = (sr as f32 / MIN_F0) as usize;
+    // 用最长 0.1s 的窗口，避免长信号计算过慢
+    let n = input.len().min((sr as f32 * 0.1) as usize);
+    estimate_f0_in(&input[..n], sr, min_lag, max_lag)
+}
+
+/// 两段音频在重叠区做等功率汉宁交叉淡化。
+///
+/// 输出长度 = `a.len() + b.len() - fade`；`fade = 0` 时直接拼接。
+pub fn crossfade(a: &[f32], b: &[f32], fade: usize) -> Vec<f32> {
+    let fade = fade.min(a.len()).min(b.len());
+    let mut out = Vec::with_capacity(a.len() + b.len() - fade);
+    out.extend_from_slice(&a[..a.len() - fade]);
+
+    for i in 0..fade {
+        // 汉宁斜坡：0 → 1，等功率版本用 sqrt 更接近人耳，这里用线性保证不削顶。
+        let w = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32) / fade as f32).cos();
+        let s = a[a.len() - fade + i] * (1.0 - w) + b[i] * w;
+        out.push(s);
+    }
+
+    out.extend_from_slice(&b[fade..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(freq: f32, sr: u32, seconds: f32) -> Vec<f32> {
+        let n = (sr as f32 * seconds) as usize;
+        (0..n)
+            .map(|i| (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn identity_is_exact() {
+        let input = sine(220.0, 48_000, 0.2);
+        let out = psola(&input, ResampleParams::default());
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn pitch_up_octave_doubles_frequency() {
+        let sr = 48_000;
+        let input = sine(220.0, sr, 0.5);
+        let out = psola(
+            &input,
+            ResampleParams {
+                pitch_ratio: 2.0,
+                time_ratio: 1.0,
+                sample_rate: sr,
+            },
+        );
+        assert!((out.len() as i64 - input.len() as i64).abs() <= 2);
+        let f0 = estimate_f0(&out[2_000..], sr).expect("voiced");
+        assert!((f0 - 440.0).abs() < 25.0, "f0 = {f0}");
+    }
+
+    #[test]
+    fn time_stretch_keeps_pitch() {
+        let sr = 48_000;
+        let input = sine(220.0, sr, 0.3);
+        let out = psola(
+            &input,
+            ResampleParams {
+                pitch_ratio: 1.0,
+                time_ratio: 2.0,
+                sample_rate: sr,
+            },
+        );
+        assert!((out.len() as f64 - input.len() as f64 * 2.0).abs() <= 2.0);
+        let f0 = estimate_f0(&out[2_000..], sr).expect("voiced");
+        assert!((f0 - 220.0).abs() < 15.0, "f0 = {f0}");
+    }
+
+    #[test]
+    fn output_is_finite_and_bounded() {
+        let sr = 48_000;
+        let input = sine(180.0, sr, 0.2);
+        let out = psola(
+            &input,
+            ResampleParams {
+                pitch_ratio: 1.5,
+                time_ratio: 0.7,
+                sample_rate: sr,
+            },
+        );
+        assert!(out.iter().all(|s| s.is_finite()));
+        let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak < 2.0, "peak = {peak}");
+    }
+
+    #[test]
+    fn crossfade_removes_boundary_jump() {
+        // 直流 +0.8 接 -0.8：硬拼接跳变 1.6，交叉淡化后应被摊平到极小。
+        let a = vec![0.8f32; 2_000];
+        let b = vec![-0.8f32; 2_000];
+
+        let hard = [a.clone(), b.clone()].concat();
+        let max_jump_hard = hard
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+
+        let smooth = crossfade(&a, &b, 512);
+        assert_eq!(smooth.len(), a.len() + b.len() - 512);
+        let max_jump_smooth = smooth
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+
+        assert!(
+            max_jump_smooth < max_jump_hard * 0.05,
+            "hard={max_jump_hard} smooth={max_jump_smooth}"
+        );
+    }
+
+    #[test]
+    fn crossfade_zero_fade_is_concat() {
+        let a = vec![1.0, 2.0];
+        let b = vec![3.0, 4.0];
+        assert_eq!(crossfade(&a, &b, 0), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+}

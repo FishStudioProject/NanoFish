@@ -98,8 +98,9 @@ where
         std::collections::HashMap::new();
 
     let mut prev_lyric: Option<String> = None;
+    let notes = expand_cvvc(project, voicebank, &tempo_map, opts.ticks_per_beat);
 
-    for note in &project.notes {
+    for note in &notes {
         if note.is_rest() {
             // 呼吸：休止段前 80% 放一段呼吸音（有对应别名才做）
             if let Some(alias) = &opts.breath_alias {
@@ -159,11 +160,15 @@ where
             Some(vb) => vb.resolve(prev_lyric.as_deref(), lyric),
             None => Some(lyric.to_string()),
         };
-        let entry = resolved.as_deref().and_then(|alias| {
+        let mut entry = resolved.as_deref().and_then(|alias| {
             voicebank
                 .and_then(|vb| vb.find(alias))
                 .or_else(|| bank.find(alias))
         });
+        // 促音没有专门别名时，退回 "cl"
+        if entry.is_none() && (lyric.starts_with('っ') || lyric.starts_with('ッ')) {
+            entry = bank.find("cl").or_else(|| bank.find("っ"));
+        }
 
         let Some(entry) = entry else {
             let hint = if lyric.chars().any(|c| !c.is_ascii() && !is_kana(c)) {
@@ -244,9 +249,13 @@ where
         // 颤音：按 VBR 参数对已渲染音频做调制重采样
         if let Some(v) = &note.vibrato {
             if v.depth > 0.0 && v.period > 0.0 {
+                let modulation = note
+                    .modulation
+                    .map(|m| (m as f32 / 100.0).clamp(0.0, 2.0))
+                    .unwrap_or(1.0);
                 let params = crate::dsp::VibratoParams {
                     rate_hz: 1000.0 / v.period,
-                    depth_cents: v.depth,
+                    depth_cents: v.depth * modulation,
                     fade_in_ms: v.fade_in.max(1.0),
                     fade_out_ms: v.fade_out.max(1.0),
                     phase: v.shift / 100.0,
@@ -269,13 +278,20 @@ where
         let insert_at = tempo_map.samples_at(note.start_tick, sr).round() as usize;
         let insert_at = insert_at.saturating_sub(pre);
 
+        // Velocity / Intensity → 增益（UTAU 里 100 为原值，可到 200）
+        let velocity = note.velocity.map(|v| (v as f32 / 100.0).clamp(0.0, 2.0)).unwrap_or(1.0);
+        let intensity = note.intensity.map(|v| (v as f32 / 100.0).clamp(0.3, 2.0)).unwrap_or(1.0);
+        let gain = velocity * intensity;
         for (i, s) in rendered.iter().enumerate() {
             if let Some(dst) = out.samples.get_mut(insert_at + i) {
-                *dst += *s;
+                *dst += *s * gain;
             }
         }
         out.rendered_notes += 1;
-        prev_lyric = Some(lyric.to_string());
+        // 插入的 CVVC「VC 段」不改变上一音符（否则下一音符的连音会算错）
+        if !note.extras.contains_key("_vc") {
+            prev_lyric = Some(lyric.to_string());
+        }
     }
 
     // 叠加后若超过满刻度，整体缩放而不是硬削波（避免失真）
@@ -294,6 +310,66 @@ where
 /// 采用常见的 ADSR 解读：从 (0, v1) 保持到 p1，在 p2 到达 v2，
 /// 保持到 p3 的 v3，再在结尾衰减到 v4；p/v 都是 0..100 的百分比。
 /// UTAU 对这个字段的实现有多个流派，这里选择最常见的一种并保持可预测。
+/// CVVC：把音符拆成「VC 过渡 + CV 主体」两个片段。
+fn expand_cvvc(
+    project: &UstProject,
+    voicebank: Option<&crate::voicebank::Voicebank>,
+    tempo_map: &crate::tempo::TempoMap,
+    _ticks_per_beat: u32,
+) -> Vec<crate::ust::UstNote> {
+    use crate::voicebank::{consonant_of, vowel_of, BankKind};
+    let Some(vb) = voicebank else {
+        return project.notes.clone();
+    };
+    if vb.kind != BankKind::Cvvc {
+        return project.notes.clone();
+    }
+
+    let mut out = Vec::with_capacity(project.notes.len());
+    let mut prev_lyric: Option<String> = None;
+    for note in &project.notes {
+        if note.is_rest() {
+            out.push(note.clone());
+            continue;
+        }
+        let lyric = note.lyric.trim();
+        let prev_vowel = prev_lyric.as_deref().and_then(vowel_of);
+        if let (Some(pv), Some(cons)) = (prev_vowel, consonant_of(lyric)) {
+            let vc_alias = format!("{pv} {cons}");
+            if vb.find(&vc_alias).is_some() {
+                let bpm = tempo_map.bpm_at(note.start_tick).max(1.0);
+                let ms_per_tick = 60_000.0 / (bpm * 480.0);
+                let note_ms = note.length_ticks as f32 * ms_per_tick;
+                let cv_entry = vb.resolve(prev_lyric.as_deref(), lyric).and_then(|a| vb.find(&a));
+                let pre = cv_entry.map(|e| e.preutterance_ms).unwrap_or(30.0);
+                let vc_ms = pre.clamp(10.0, (note_ms * 0.35).max(10.0));
+                let vc_ticks = (vc_ms / ms_per_tick).round().max(1.0) as u64;
+                if vc_ticks < note.length_ticks {
+                    let mut vc = note.clone();
+                    vc.lyric = vc_alias;
+                    vc.length_ticks = vc_ticks;
+                    vc.pitch = None;
+                    vc.envelope = None;
+                    vc.vibrato = None;
+                    vc.velocity = note.velocity;
+                    vc.extras.insert("_vc".to_string(), "1".to_string());
+                    out.push(vc);
+
+                    let mut main = note.clone();
+                    main.start_tick = note.start_tick + vc_ticks;
+                    main.length_ticks = note.length_ticks - vc_ticks;
+                    out.push(main);
+                    prev_lyric = Some(lyric.to_string());
+                    continue;
+                }
+            }
+        }
+        out.push(note.clone());
+        prev_lyric = Some(lyric.to_string());
+    }
+    out
+}
+
 fn is_kana(c: char) -> bool {
     matches!(c as u32, 0x3041..=0x309F | 0x30A1..=0x30FF)
 }
@@ -506,6 +582,60 @@ Envelope=0,5,35,0,100,100,0
         });
         // 120BPM 的一拍 0.5s + 240BPM 的一拍 0.25s = 0.75s
         assert_eq!(out.samples.len(), 36_000);
+    }
+
+    #[test]
+    fn cvvc_splits_into_vc_and_cv() {
+        let dir = std::env::temp_dir().join("nanofish-render-cvvc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oto.ini"), "vc.wav=a k,0,0,0,30,0\ncv.wav=ka,0,0,0,30,0\n").unwrap();
+        let vb = crate::voicebank::Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.kind, crate::voicebank::BankKind::Cvvc);
+
+        let project = UstProject::parse(
+            "[#0000]\nLength=480\nLyric=ka\nNoteNum=60\n[#0001]\nLength=480\nLyric=ka\nNoteNum=60\n",
+        )
+        .unwrap();
+        let bank = OtoBank::load(dir.join("oto.ini")).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = render_with_voicebank(&project, &bank, &vb, &RenderOptions::default(), |name| {
+            seen.borrow_mut().push(name.to_string());
+            Some((vec![0.4f32; 48_000], 48_000))
+        });
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // 第一音符 ka；第二音符拆成 VC(a k) + ka（CV 波形走缓存，不再重复加载）
+        assert_eq!(out.rendered_notes, 3);
+        assert_eq!(*seen.borrow(), vec!["cv.wav", "vc.wav"]);
+    }
+
+    #[test]
+    fn sokuon_uses_cl_alias() {
+        let project = UstProject::parse("[#0000]\nLength=240\nLyric=っ\nNoteNum=60\n").unwrap();
+        let bank = OtoBank::parse("cl.wav=cl,0,0,0,0,0\n");
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some(tone(220.0, 48_000, 0.5))
+        });
+        assert_eq!(out.rendered_notes, 1);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn velocity_scales_amplitude() {
+        let project = |velocity: i32| {
+            UstProject::parse(&format!(
+                "[#0000]\nLength=480\nLyric=a\nNoteNum=60\nVelocity={velocity}\n"
+            ))
+            .unwrap()
+        };
+        let bank = OtoBank::parse("v.wav=a,0,0,0,0,0\n");
+        let peak = |v: i32| {
+            let out = render(&project(v), &bank, &RenderOptions::default(), |_| {
+                Some(tone(220.0, 48_000, 0.5))
+            });
+            out.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        let (loud, quiet) = (peak(100), peak(50));
+        assert!((quiet / loud - 0.5).abs() < 0.05, "loud={loud} quiet={quiet}");
     }
 
     #[test]

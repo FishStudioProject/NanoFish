@@ -29,7 +29,7 @@ impl TempoMap {
         Self { events, ticks_per_beat }
     }
 
-    fn bpm_at(&self, tick: u64) -> f32 {
+    pub fn bpm_at(&self, tick: u64) -> f32 {
         let mut bpm = self.events[0].1;
         for (t, value) in &self.events {
             if *t <= tick {

@@ -287,6 +287,8 @@ pub unsafe extern "C" fn nanofish_render_ust(
         ..Default::default()
     };
     // 有音源目录时走音素器（VCV/CVVC 组合别名），失败则退回精确匹配
+    let mut opts = opts;
+    opts.breath_alias = BREATH_ALIAS.lock().ok().and_then(|g| g.clone());
     let result = match crate::voicebank::Voicebank::open(&voice_dir) {
         Ok(vb) => crate::render::render_from_dir_with_voicebank(&project, &bank, &vb, &voice_dir, &opts),
         Err(_) => crate::render::render_from_dir(&project, &bank, &voice_dir, &opts),
@@ -399,6 +401,29 @@ pub unsafe extern "C" fn nanofish_voicebank_resolve(
 pub unsafe extern "C" fn nanofish_voicebank_free(vb: *mut crate::voicebank::Voicebank) {
     if !vb.is_null() {
         drop(Box::from_raw(vb));
+    }
+}
+
+/// 全局呼吸音别名（None = 不插呼吸）。
+static BREATH_ALIAS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 设置呼吸音别名（如 `br`）；传 NULL 关闭。返回 0 成功。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_set_breath_alias(alias: *const std::ffi::c_char) -> i32 {
+    let value = if alias.is_null() {
+        None
+    } else {
+        match std::ffi::CStr::from_ptr(alias).to_str() {
+            Ok(s) if !s.is_empty() => Some(s.to_string()),
+            _ => None,
+        }
+    };
+    match BREATH_ALIAS.lock() {
+        Ok(mut guard) => {
+            *guard = value;
+            NF_OK
+        }
+        Err(_) => NF_ERR_NULL_POINTER,
     }
 }
 

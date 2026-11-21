@@ -56,6 +56,8 @@ impl Default for CharacterInfo {
 }
 
 pub struct Voicebank {
+    /// presamp.ini 的 [REPLACE] 替换表（罗马音 → 假名等）
+    pub replacements: Vec<(String, String)>,
     pub dir: PathBuf,
     pub oto_path: PathBuf,
     pub character: CharacterInfo,
@@ -78,12 +80,14 @@ impl Voicebank {
         let bank = OtoBank::load(&oto_path)?;
         let character = load_character(&dir.join("character.txt"));
         let kind = detect_kind(&bank);
+        let replacements = load_presamp_replace(&dir).unwrap_or_default();
 
         Ok(Self {
             dir,
             oto_path,
             character,
             kind,
+            replacements,
             encoding: bank.encoding,
             bank,
         })
@@ -118,6 +122,11 @@ impl Voicebank {
         if lyric != raw {
             // 音源若直接以汉字为别名，优先精确命中
             out.push(raw.to_string());
+        }
+        // 促音：先试独立的「cl / っ」别名
+        if lyric.starts_with('っ') || lyric.starts_with('ッ') {
+            out.push("cl".to_string());
+            out.push("っ".to_string());
         }
         let prev_vowel = prev_lyric.and_then(vowel_of);
         // 依次尝试原文/假名/罗马音三种写法，覆盖 VCV、CVVC 与 CV 音源
@@ -190,6 +199,17 @@ fn load_character(path: &Path) -> CharacterInfo {
 /// 取歌词的"读音"：
 /// * `漢字(かんじ)` / `漢字[かんじ]` / `漢字（かんじ）` / `漢字［かんじ］` → 括号内容
 /// * 没有注音时返回原歌词
+/// 应用音源自带的 presamp 替换表。
+pub fn apply_replacements<'a>(lyric: &'a str, replacements: &[(String, String)]) -> std::borrow::Cow<'a, str> {
+    let mut out = lyric.to_string();
+    for (from, to) in replacements {
+        if out.to_lowercase().contains(from.as_str()) {
+            out = out.to_lowercase().replace(from.as_str(), to);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn reading_of(lyric: &str) -> &str {
     let s = lyric.trim();
     for (open, close) in [('(', ')'), ('[', ']'), ('（', '）'), ('［', '］')] {
@@ -295,6 +315,47 @@ fn reading_forms(reading: &str) -> Vec<String> {
     }
     forms.dedup();
     forms
+}
+
+/// 读 `presamp.ini` 的 `[REPLACE]` 段（`ra,ら` 形式）。
+fn load_presamp_replace(dir: &std::path::Path) -> Option<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(dir.join("presamp.ini")).ok()?;
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_section = line.eq_ignore_ascii_case("[REPLACE]");
+            continue;
+        }
+        if !in_section || line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if let Some((from, to)) = line.split_once(',') {
+            let (from, to) = (from.trim(), to.trim());
+            if !from.is_empty() && !to.is_empty() {
+                out.push((from.to_lowercase(), to.to_string()));
+            }
+        }
+    }
+    // 长串优先，避免 "k" 抢先于 "ky"
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    Some(out)
+}
+
+/// 从歌词里取辅音（用于 CVVC 的 VC 别名，如 `ka` → `k`、`shi` → `sh`）。
+pub fn consonant_of(lyric: &str) -> Option<String> {
+    let reading = reading_of(lyric);
+    let romaji = if reading.chars().all(|c| c.is_ascii_alphabetic()) {
+        reading.to_ascii_lowercase()
+    } else {
+        hiragana_to_romaji(reading)?
+    };
+    let vowel_pos = romaji.rfind(|c| matches!(c, 'a' | 'i' | 'u' | 'e' | 'o'))?;
+    if vowel_pos == 0 {
+        return None; // 元音开头的音节没有辅音
+    }
+    Some(romaji[..vowel_pos].to_string())
 }
 
 /// 从歌词里取元音（支持平假名与罗马音）。
@@ -428,6 +489,23 @@ mod tests {
         std::fs::write(dir2.join("oto.ini"), "a.wav=- a,0,0,0,0,0\nb.wav=a ki,0,0,0,0,0\n").unwrap();
         let vb2 = Voicebank::open(&dir2).unwrap();
         assert_eq!(vb2.resolve(Some("か"), "き").as_deref(), Some("a ki"));
+    }
+
+    #[test]
+    fn presamp_replacements_loaded() {
+        let dir = std::env::temp_dir().join("nanofish-vb-presamp");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oto.ini"), "a.wav=ら,0,0,0,0,0\n").unwrap();
+        std::fs::write(
+            dir.join("presamp.ini"),
+            "[VOWEL]\na,i,u,e,o\n[REPLACE]\nra,ら\n",
+        )
+        .unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert!(!vb.replacements.is_empty());
+        let replaced = apply_replacements("ra", &vb.replacements);
+        assert_eq!(replaced, "ら");
+        assert_eq!(vb.resolve(None, "ra").as_deref(), Some("ら"));
     }
 
     #[test]

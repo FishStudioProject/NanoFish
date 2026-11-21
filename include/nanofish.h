@@ -117,6 +117,9 @@ int32_t nanofish_voicebank_resolve(const NfVoicebank *vb, const char *prev_lyric
                                    const char *lyric, char *out, size_t cap);
 void nanofish_voicebank_free(NfVoicebank *vb);
 
+/* 呼吸音别名（如 "br"），传 NULL 关闭 */
+int32_t nanofish_set_breath_alias(const char *alias);
+
 /* ---- ONNX 共振峰推理（编译时启用 ai feature 才有实现）---- */
 
 /* features: 8 个 f32；out: [f1_offset, f2_offset]（Hz，已裁剪到 ±60） */

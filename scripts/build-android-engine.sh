@@ -35,5 +35,5 @@ cargo build --release --lib --target aarch64-linux-android --no-default-features
 
 DEST="$COLORFUL/src/ColorfulVoice.Android/lib/arm64-v8a"
 mkdir -p "$DEST"
-cp "$ROOT/NanoFish/target/aarch64-linux-android/release/libnanofish.so" "$DEST/"
+cp "$ROOT/target/aarch64-linux-android/release/libnanofish.so" "$DEST/"
 echo "已生成 $DEST/libnanofish.so（$(du -h "$DEST/libnanofish.so" | cut -f1)）"

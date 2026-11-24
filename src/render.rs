@@ -270,7 +270,8 @@ where
         }
 
         // 交界处按 oto overlap 做汉宁淡入淡出，近似 UTAU 的交叉淡化
-        let fade = (ms(entry.overlap_ms).max(0) as usize).min(rendered.len() / 2);
+        // 至少 4ms 淡入淡出，避免音符边缘出现咔哒声
+        let fade = (ms(entry.overlap_ms).max(ms(4.0)) as usize).min(rendered.len() / 2);
         apply_edges(&mut rendered, fade);
 
         // 元音起点对齐音符位置：声音从 preutterance 之前开始
@@ -383,7 +384,10 @@ fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope) {
     let p1 = clamp_pct(env.p1);
     let p2 = clamp_pct(env.p2).max(p1);
     let p3 = clamp_pct(env.p3).max(p2);
+    let p4 = clamp_pct(env.p4.unwrap_or(env.p3)).max(p3);
+    let p5 = clamp_pct(env.p5.unwrap_or(100.0)).max(p4);
     let v = |x: f32| (x / 100.0).clamp(0.0, 4.0);
+    let v5 = v(env.v5.unwrap_or(env.v4));
 
     for (i, sample) in buf.iter_mut().enumerate() {
         let t = i as f32 / len;
@@ -393,8 +397,12 @@ fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope) {
             lerp(v(env.v1), v(env.v2), (t - p1) / (p2 - p1).max(1e-6))
         } else if t <= p3 {
             lerp(v(env.v2), v(env.v3), (t - p2) / (p3 - p2).max(1e-6))
+        } else if t <= p4 {
+            lerp(v(env.v3), v(env.v4), (t - p3) / (p4 - p3).max(1e-6))
+        } else if t <= p5 {
+            lerp(v(env.v4), v5, (t - p4) / (p5 - p4).max(1e-6))
         } else {
-            lerp(v(env.v3), v(env.v4), (t - p3) / (1.0 - p3).max(1e-6))
+            v5
         };
         *sample *= gain;
     }
@@ -722,5 +730,40 @@ Envelope=0,5,35,0,100,100,0
         assert_eq!(out.rendered_notes, 0);
         assert_eq!(out.samples.len(), 24_000);
         assert!(out.samples.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn note_edges_are_faded() {
+        let project = UstProject::parse(UST).unwrap();
+        let bank = OtoBank::parse(OTO);
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some(tone(220.0, 48_000, 1.0))
+        });
+        let first = out.samples.first().copied().unwrap_or(1.0).abs();
+        let last = out.samples.last().copied().unwrap_or(1.0).abs();
+        assert!(first < 0.05, "首个样本未淡入: {first}");
+        assert!(last < 0.05, "末个样本未淡出: {last}");
+    }
+
+    #[test]
+    fn envelope_uses_tail_points() {
+        let mut buf = vec![1.0f32; 1_000];
+        let env = crate::ust::Envelope {
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+            v1: 100.0,
+            v2: 100.0,
+            v3: 100.0,
+            v4: 100.0,
+            percentage: true,
+            p4: Some(0.0),
+            p5: Some(100.0),
+            v5: Some(0.0),
+        };
+        apply_envelope(&mut buf, &env);
+        assert!(buf[0] > 0.9, "起始应保持音量: {}", buf[0]);
+        assert!(buf[999].abs() < 0.05, "尾部应收到 0: {}", buf[999]);
+        assert!(buf[500] < 0.6, "中段应已衰减: {}", buf[500]);
     }
 }

@@ -66,7 +66,7 @@ pub fn psola(input: &[f32], params: ResampleParams) -> Vec<f32> {
     if (pitch_ratio - 1.0).abs() < 1e-4 {
         stretched
     } else {
-        resample_linear(&stretched, pitch_ratio)
+        resample_sinc(&stretched, pitch_ratio)
     }
 }
 
@@ -98,10 +98,12 @@ pub fn wsola_time_stretch(input: &[f32], ratio: f32, sr: u32) -> Vec<f32> {
     let mut prev_in = 0usize;
     let mut out_pos = 0usize;
 
-    while out_pos + frame <= out_len {
+    while out_pos < out_len {
         let target = prev_in + hop_in;
         let natural = prev_in + hop_out;
-        let best = best_match(input, target, natural, search, sim);
+        // 分析帧必须完整落在输入里，否则尾部会写出静音（长倍率拉伸时的“掉音”）
+        let best = best_match(input, target, natural, search, sim)
+            .min(input.len().saturating_sub(frame));
 
         for k in 0..frame {
             let dst = out_pos + k;
@@ -236,6 +238,67 @@ pub fn resample_linear(input: &[f32], ratio: f32) -> Vec<f32> {
         out.push(sample_at(input, i as f64 * ratio as f64));
     }
     out
+}
+
+/// Kaiser 窗 sinc 重采样：比线性插值少很多高频镜像，变调时音色更干净。
+pub fn resample_sinc(input: &[f32], ratio: f32) -> Vec<f32> {
+    let ratio = sanitize_ratio(ratio);
+    if (ratio - 1.0).abs() < 1e-6 {
+        return input.to_vec();
+    }
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let out_len = ((input.len() as f64 / ratio as f64).round() as usize).max(1);
+    const HALF: i32 = 8; // 16 抽头
+    let cutoff = (1.0 / ratio as f64).min(1.0); // 降采样时压带宽，避免混叠
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio as f64;
+        let base = pos.floor() as isize;
+        let frac = pos - base as f64;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in -HALF + 1..=HALF {
+            let idx = base + k as isize;
+            if idx < 0 || idx >= input.len() as isize {
+                continue;
+            }
+            let t = k as f64 - frac;
+            let x = t * cutoff;
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+            };
+            let w = kaiser_window(t / HALF as f64, 6.0);
+            let coeff = sinc * w * cutoff;
+            acc += input[idx as usize] as f64 * coeff;
+            wsum += coeff;
+        }
+        out.push(if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 });
+    }
+    out
+}
+
+fn kaiser_window(x: f64, beta: f64) -> f64 {
+    let r = x.abs();
+    if r >= 1.0 {
+        return 0.0;
+    }
+    let arg = beta * (1.0 - r * r).sqrt();
+    bessel_i0(arg) / bessel_i0(beta)
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let y = x * x / 4.0;
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for k in 1..32 {
+        term *= y / (k as f64 * k as f64);
+        sum += term;
+    }
+    sum
 }
 
 fn sanitize_ratio(r: f32) -> f32 {
@@ -693,5 +756,40 @@ mod tests {
         let a = vec![1.0, 2.0];
         let b = vec![3.0, 4.0];
         assert_eq!(crossfade(&a, &b, 0), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn sinc_shift_keeps_pitch_and_length() {
+        let sr = 48_000u32;
+        let tone: Vec<f32> = (0..sr / 2)
+            .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let up = resample_sinc(&tone, 2.0);
+        assert!((up.len() as i64 - (sr / 4) as i64).abs() <= 1, "len {}", up.len());
+        let f0 = estimate_f0(&up[2_000..8_000], sr).expect("voiced");
+        assert!((f0 - 440.0).abs() < 6.0, "f0 = {f0}");
+    }
+
+    #[test]
+    fn stretch_keeps_level_uniform() {
+        let sr = 48_000u32;
+        let tone: Vec<f32> = (0..sr)
+            .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        for ratio in [0.5f32, 2.0f32] {
+            let out = wsola_time_stretch(&tone, ratio, sr);
+            // 每 50ms 窗口 RMS，起伏应有限（没有明显的颗粒起伏）
+            let win = (sr / 20) as usize;
+            let rms: Vec<f32> = out
+                .chunks(win)
+                .map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt())
+                .collect();
+            let mid = &rms[1..rms.len() - 1];
+            let max = mid.iter().cloned().fold(0.0f32, f32::max);
+            let min = mid.iter().cloned().fold(f32::MAX, f32::min);
+            assert!(min > 0.1, "ratio {ratio}: 音量塌陷 {min}");
+            assert!(max / min < 1.6, "ratio {ratio}: 颗粒起伏过大 max={max} min={min}");
+        }
     }
 }

@@ -246,6 +246,23 @@ where
         rendered.resize(target_len, 0.0);
         rendered.truncate(target_len);
 
+        // 音高曲线（PBS/PBW/PBY）：按半音偏移重采样，再把时长拉回音符长度。
+        // 曲线坐标是「相对音符起点的毫秒」，而 rendered 的 0 点在音符起点之前
+        // preutterance 毫秒处，所以要减去这个偏移。
+        if let Some(bend) = &note.pitch {
+            let points = bend.points();
+            if points.len() >= 2 {
+                let pre_ms = note.pre_utterance.unwrap_or(entry.preutterance_ms).max(0.0);
+                let bent = dsp::apply_pitch_curve(&rendered, sr, |t_ms| {
+                    pitch_at(&points, t_ms - pre_ms)
+                });
+                let ratio = target_len as f32 / bent.len().max(1) as f32;
+                rendered = dsp::wsola_time_stretch(&bent, ratio, sr);
+                rendered.resize(target_len, 0.0);
+                rendered.truncate(target_len);
+            }
+        }
+
         // 颤音：按 VBR 参数对已渲染音频做调制重采样
         if let Some(v) = &note.vibrato {
             if v.depth > 0.0 && v.period > 0.0 {
@@ -410,6 +427,51 @@ fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope) {
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+/// 音高曲线在 `x` 毫秒处的半音偏移，按 PBM 形状插值。
+///
+/// * `s`（S 形）：两端平缓、中间陡，用余弦缓动；
+/// * `r`（反 S 形）：两端陡、中间平缓，用反向余弦缓动；
+/// * `j`（阶跃）：到点才跳变，段内保持起点值；
+/// * 其它按线性处理。
+///
+/// 曲线之外保持端点值（不延伸到 ±∞），这样只有中间一段被弯。
+pub fn pitch_at(points: &[crate::ust::PitchPoint], x: f32) -> f32 {
+    use crate::ust::PitchShape;
+    if points.is_empty() {
+        return 0.0;
+    }
+    if x <= points[0].x {
+        return points[0].y;
+    }
+    for i in 1..points.len() {
+        let a = points[i - 1];
+        let b = points[i];
+        if x <= b.x {
+            let span = b.x - a.x;
+            if span <= 1e-6 {
+                return b.y;
+            }
+            let t = ((x - a.x) / span).clamp(0.0, 1.0);
+            // 拐点形状描述「从该点出发的这一段」，与 UTAU 的 PBM 顺序一致
+            let eased = match a.shape {
+                PitchShape::S => 0.5 - 0.5 * (std::f32::consts::PI * t).cos(),
+                PitchShape::R => 1.0 - (0.5 - 0.5 * (std::f32::consts::PI * t).cos()),
+                PitchShape::J => {
+                    // 阶跃：段内保持起点值，走到段末才跳到终点
+                    if t >= 1.0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                PitchShape::Linear => t,
+            };
+            return lerp(a.y, b.y, eased);
+        }
+    }
+    points[points.len() - 1].y
 }
 
 /// 汉宁窗淡入淡出（`fade = 0` 时不做处理）。
@@ -765,5 +827,70 @@ Envelope=0,5,35,0,100,100,0
         assert!(buf[0] > 0.9, "起始应保持音量: {}", buf[0]);
         assert!(buf[999].abs() < 0.05, "尾部应收到 0: {}", buf[999]);
         assert!(buf[500] < 0.6, "中段应已衰减: {}", buf[500]);
+    }
+
+    #[test]
+    fn pitch_curve_bends_rendered_audio() {
+        // 一个音符，曲线从 0 半音线性升到 +12 半音：前半段约 220Hz，后半段约 440Hz。
+        let ust = "\
+[#0000]
+Length=960
+Lyric=a
+NoteNum=60
+PBS=0;0
+PBW=500,500
+PBY=12,12
+";
+        let project = UstProject::parse(ust).unwrap();
+        let bank = OtoBank::parse(OTO);
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some(tone(220.0, 48_000, 2.0))
+        });
+        assert_eq!(out.rendered_notes, 1);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+
+        // 音符 960 tick @120BPM = 1.0s；末尾 100ms 应已接近 +12 半音（440Hz）
+        let tail = &out.samples[out.samples.len() - 4_000..];
+        let f0_tail = dsp::estimate_f0(tail, 48_000).expect("voiced");
+        assert!(
+            f0_tail > 380.0,
+            "曲线末端应升到接近 440Hz，实际 {f0_tail}"
+        );
+        // 开头应仍在基准附近
+        let head = &out.samples[1_000..9_000];
+        let f0_head = dsp::estimate_f0(head, 48_000).expect("voiced");
+        assert!(f0_head < 300.0, "曲线起点应接近 220Hz，实际 {f0_head}");
+    }
+
+    #[test]
+    fn pitch_at_respects_shape_and_bounds() {
+        use crate::ust::{PitchPoint, PitchShape};
+        let pts = vec![
+            PitchPoint { x: 0.0, y: 0.0, shape: PitchShape::Linear },
+            PitchPoint { x: 100.0, y: 2.0, shape: PitchShape::Linear },
+        ];
+        assert!((pitch_at(&pts, -50.0) - 0.0).abs() < 1e-6, "左端点外应保持首点");
+        assert!((pitch_at(&pts, 50.0) - 1.0).abs() < 1e-3, "线性中点应为 1");
+        assert!((pitch_at(&pts, 500.0) - 2.0).abs() < 1e-6, "右端点外应保持末点");
+
+        // S 形在中点与线性相同，但 1/4 处明显更低；R 形相反
+        let s = vec![
+            PitchPoint { x: 0.0, y: 0.0, shape: PitchShape::S },
+            PitchPoint { x: 100.0, y: 2.0, shape: PitchShape::Linear },
+        ];
+        let r = vec![
+            PitchPoint { x: 0.0, y: 0.0, shape: PitchShape::R },
+            PitchPoint { x: 100.0, y: 2.0, shape: PitchShape::Linear },
+        ];
+        assert!(pitch_at(&s, 25.0) < 0.4, "S 形前段应更平缓");
+        assert!(pitch_at(&r, 25.0) > 1.0, "R 形前段应更陡");
+
+        // J 形：段内保持起点值，到点跳变
+        let j = vec![
+            PitchPoint { x: 0.0, y: 0.0, shape: PitchShape::J },
+            PitchPoint { x: 100.0, y: 2.0, shape: PitchShape::Linear },
+        ];
+        assert!(pitch_at(&j, 99.0).abs() < 1e-6, "J 形段内不应变化");
+        assert!((pitch_at(&j, 100.0) - 2.0).abs() < 1e-6);
     }
 }

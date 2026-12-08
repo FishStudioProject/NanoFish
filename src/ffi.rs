@@ -295,6 +295,127 @@ pub unsafe extern "C" fn nanofish_render_ust(
     };
 
     // 记录统计与警告，宿主可展示（手机上没有日志，只能靠这个）
+    finish_render(result, sample_rate, out)
+}
+
+/// 渲染内存中的音符（宿主编辑后的状态，不经过磁盘 UST）。
+///
+/// 与 [`nanofish_render_ust`] 的唯一区别是音符来源：这里直接吃宿主传入的
+/// 音符数组 + extras blob，因此画好的音高曲线、改过的歌词能立刻听到。
+///
+/// # Safety
+/// `notes` 指向 `count` 个 [`NfNote`]；`extras` 指向 `extras_len` 字节的 blob；
+/// 两者在调用期间必须有效。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_render_notes(
+    oto_path: *const c_char,
+    voice_dir: *const c_char,
+    sample_rate: u32,
+    tempo: f32,
+    notes: *const NfNote,
+    count: usize,
+    extras: *const u8,
+    extras_len: usize,
+    out: *mut NfAudioBuffer,
+) -> i32 {
+    if oto_path.is_null() || voice_dir.is_null() || out.is_null() {
+        set_last_error("nanofish_render_notes: null pointer");
+        return NF_ERR_NULL_POINTER;
+    }
+    if notes.is_null() && count > 0 {
+        set_last_error("nanofish_render_notes: null notes with non-zero count");
+        return NF_ERR_NULL_POINTER;
+    }
+    let oto_path = CStr::from_ptr(oto_path).to_string_lossy().into_owned();
+    let voice_dir = CStr::from_ptr(voice_dir).to_string_lossy().into_owned();
+
+    let project = match decode_project(tempo, notes, count, extras, extras_len) {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(&format!("nanofish_render_notes: {e}"));
+            return NF_ERR_INVALID_ARGUMENT;
+        }
+    };
+    let bank = match crate::oto::OtoBank::load(&oto_path) {
+        Ok(b) => b,
+        Err(e) => {
+            set_last_error(&format!("nanofish_render_notes: {e}"));
+            return NF_ERR_IO;
+        }
+    };
+
+    let mut opts = crate::render::RenderOptions {
+        sample_rate,
+        ..Default::default()
+    };
+    opts.breath_alias = BREATH_ALIAS.lock().ok().and_then(|g| g.clone());
+    let result = match crate::voicebank::Voicebank::open(&voice_dir) {
+        Ok(vb) => crate::render::render_from_dir_with_voicebank(&project, &bank, &vb, &voice_dir, &opts),
+        Err(_) => crate::render::render_from_dir(&project, &bank, &voice_dir, &opts),
+    };
+
+    finish_render(result, sample_rate, out)
+}
+
+/// 把 `NfNote` 数组还原成 [`UstProject`]（保存与渲染共用）。
+unsafe fn decode_project(
+    tempo: f32,
+    notes: *const NfNote,
+    count: usize,
+    extras: *const u8,
+    extras_len: usize,
+) -> Result<crate::ust::UstProject, String> {
+    let blob: &[u8] = if extras.is_null() || extras_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(extras, extras_len)
+    };
+    let note_slice: &[NfNote] = if count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(notes, count)
+    };
+
+    let mut lyrics: Vec<String> = Vec::with_capacity(count);
+    let mut texts: Vec<String> = Vec::with_capacity(count);
+    let mut geometry: Vec<(u64, u64, i32)> = Vec::with_capacity(count);
+    for n in note_slice {
+        let lyric = CStr::from_ptr(n.lyric.as_ptr() as *const c_char)
+            .to_string_lossy()
+            .into_owned();
+        let off = n.extras_off as usize;
+        let len = n.extras_len as usize;
+        let text = blob
+            .get(off..off.saturating_add(len))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let is_rest = n.flags & 1 == 1;
+        lyrics.push(if is_rest { "R".to_string() } else { lyric });
+        texts.push(text);
+        geometry.push((n.start_tick as u64, n.length_ticks as u64, n.note_num));
+    }
+
+    let out: Vec<crate::ust::UstNoteOut> = geometry
+        .iter()
+        .enumerate()
+        .map(|(i, (start, len, note_num))| crate::ust::UstNoteOut {
+            start_tick: *start,
+            length_ticks: *len,
+            note_num: *note_num,
+            lyric: &lyrics[i],
+            extras: &texts[i],
+        })
+        .collect();
+    let text = crate::ust::write_ust(&out, tempo, "");
+    crate::ust::UstProject::parse(&text).map_err(|e| e.to_string())
+}
+
+/// 把渲染结果转成 C 缓冲区并记录诊断摘要。
+fn finish_render(
+    result: crate::render::RenderOutput,
+    sample_rate: u32,
+    out: *mut NfAudioBuffer,
+) -> i32 {
     let summary = format!(
         "渲染 {} 个音符，跳过 {} 个{}",
         result.rendered_notes,
@@ -317,7 +438,9 @@ pub unsafe extern "C" fn nanofish_render_ust(
         sample_rate,
     };
     std::mem::forget(samples);
-    *out = buffer;
+    unsafe {
+        *out = buffer;
+    }
     set_last_error("");
     NF_OK
 }

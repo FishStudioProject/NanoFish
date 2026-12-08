@@ -250,33 +250,73 @@ pub fn resample_sinc(input: &[f32], ratio: f32) -> Vec<f32> {
         return Vec::new();
     }
     let out_len = ((input.len() as f64 / ratio as f64).round() as usize).max(1);
-    const HALF: i32 = 8; // 16 抽头
-    let cutoff = (1.0 / ratio as f64).min(1.0); // 降采样时压带宽，避免混叠
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
-        let pos = i as f64 * ratio as f64;
-        let base = pos.floor() as isize;
-        let frac = pos - base as f64;
-        let mut acc = 0.0f64;
-        let mut wsum = 0.0f64;
-        for k in -HALF + 1..=HALF {
-            let idx = base + k as isize;
-            if idx < 0 || idx >= input.len() as isize {
-                continue;
-            }
-            let t = k as f64 - frac;
-            let x = t * cutoff;
-            let sinc = if x.abs() < 1e-9 {
-                1.0
-            } else {
-                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
-            };
-            let w = kaiser_window(t / HALF as f64, 6.0);
-            let coeff = sinc * w * cutoff;
-            acc += input[idx as usize] as f64 * coeff;
-            wsum += coeff;
+        out.push(sinc_sample(input, i as f64 * ratio as f64, ratio as f64));
+    }
+    out
+}
+
+/// 16 抽头 Kaiser(β=6) 窗 sinc 单点取值。
+///
+/// `rate` 是读取速率（>1 = 快读 = 升调），降采样时按 `1/rate` 压带宽避免混叠。
+fn sinc_sample(input: &[f32], pos: f64, rate: f64) -> f32 {
+    const HALF: i32 = 8; // 16 抽头
+    let cutoff = (1.0 / rate).min(1.0);
+    let base = pos.floor() as isize;
+    let frac = pos - base as f64;
+    let mut acc = 0.0f64;
+    let mut wsum = 0.0f64;
+    for k in -HALF + 1..=HALF {
+        let idx = base + k as isize;
+        if idx < 0 || idx >= input.len() as isize {
+            continue;
         }
-        out.push(if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 });
+        let t = k as f64 - frac;
+        let x = t * cutoff;
+        let sinc = if x.abs() < 1e-9 {
+            1.0
+        } else {
+            (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+        };
+        let w = kaiser_window(t / HALF as f64, 6.0);
+        let coeff = sinc * w * cutoff;
+        acc += input[idx as usize] as f64 * coeff;
+        wsum += coeff;
+    }
+    if wsum.abs() > 1e-9 {
+        (acc / wsum) as f32
+    } else {
+        0.0
+    }
+}
+
+/// 按随时间变化的音高曲线重采样（UST 的 PBS/PBW/PBY）。
+///
+/// `semitone_at_ms(t)` 给出「距输入起点 t 毫秒」处的半音偏移；读取速率随它变化，
+/// 因此输出长度会随累计速率伸缩（升调变短），由调用方再做时长归一。
+pub fn apply_pitch_curve<F>(input: &[f32], sr: u32, semitone_at_ms: F) -> Vec<f32>
+where
+    F: Fn(f32) -> f32,
+{
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let sr = sr.max(8_000);
+    let ms_per_sample = 1000.0 / sr as f32;
+    let len = input.len() as f64;
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut pos = 0.0f64;
+    while pos < len {
+        let semis = semitone_at_ms(pos as f32 * ms_per_sample);
+        let rate = if semis.is_finite() {
+            (2f64.powf(semis as f64 / 12.0)).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        out.push(sinc_sample(input, pos, rate));
+        pos += rate;
     }
     out
 }

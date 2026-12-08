@@ -251,7 +251,9 @@ where
         // preutterance 毫秒处，所以要减去这个偏移。
         if let Some(bend) = &note.pitch {
             let points = bend.points();
-            if points.len() >= 2 {
+            // 全零曲线是「画了但没弯」，直接跳过，省一次整段重采样
+            let bends = points.iter().any(|p| p.y.abs() > 1e-4);
+            if points.len() >= 2 && bends {
                 let pre_ms = note.pre_utterance.unwrap_or(entry.preutterance_ms).max(0.0);
                 let bent = dsp::apply_pitch_curve(&rendered, sr, |t_ms| {
                     pitch_at(&points, t_ms - pre_ms)
@@ -287,8 +289,11 @@ where
         }
 
         // 交界处按 oto overlap 做汉宁淡入淡出，近似 UTAU 的交叉淡化
+        // 音符自己的 VoiceOverlap 覆盖 oto 的 overlap（UTAU 语义：负数 = 不留重叠）
         // 至少 4ms 淡入淡出，避免音符边缘出现咔哒声
-        let fade = (ms(entry.overlap_ms).max(ms(4.0)) as usize).min(rendered.len() / 2);
+        let overlap_ms = note.voice_overlap.unwrap_or(entry.overlap_ms);
+        let fade_ms = if overlap_ms < 0.0 { 4.0 } else { overlap_ms.max(4.0) };
+        let fade = (ms(fade_ms).max(1) as usize).min(rendered.len() / 2);
         apply_edges(&mut rendered, fade);
 
         // 元音起点对齐音符位置：声音从 preutterance 之前开始

@@ -94,7 +94,8 @@ impl OtoBank {
                 continue;
             }
 
-            let alias = unquote(fields[0].trim());
+            // 全角连字符/全角空格归一成半角，否则音素器生成的半角别名查不到
+            let alias = normalize_alias(&unquote(fields[0].trim()));
             if fields.len() < 6 {
                 bank.warnings.push(format!(
                     "第 {line_no} 行: 参数不足 6 段（别名 + 5 个数值），缺少的按 0 处理"
@@ -169,6 +170,19 @@ impl fmt::Display for OtoBank {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "OtoBank({} 条, {})", self.entries.len(), self.encoding)
     }
+}
+
+/// 别名归一化：UTAU 音源里 `－ か`（全角）与 `- か`（半角）是同一件事。
+fn normalize_alias(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '－' | '−' | '—' | '‐' | '–' => '-',
+            '　' | '\u{00A0}' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn unquote(s: &str) -> String {

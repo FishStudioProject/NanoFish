@@ -116,7 +116,8 @@ impl Voicebank {
 
     /// 按优先级列出候选别名（供 UI 展示"为什么选这个"）。
     pub fn candidates(&self, prev_lyric: Option<&str>, lyric: &str) -> Vec<String> {
-        let raw = lyric.trim();
+        let raw = normalize_alias(lyric);
+        let raw = raw.as_str();
         let lyric = reading_of(raw);
         let mut out = Vec::new();
         if lyric != raw {
@@ -133,9 +134,13 @@ impl Voicebank {
         for form in reading_forms(lyric) {
             let cur_vowel = vowel_of(&form);
             if let Some(pv) = prev_vowel.as_deref() {
-                out.push(format!("{pv} {form}"));
-                if let Some(cur) = cur_vowel.as_deref() {
-                    out.push(format!("{pv} {cur}"));
+                // 前接部分有两种写法：罗马音元音（a か）与假名元音（あ か）。
+                // 真实 VCV 音源两种都有，只试罗马音会让纯假名音源整首未命中。
+                for prev_form in prev_forms(pv) {
+                    out.push(format!("{prev_form} {form}"));
+                    if let Some(cur) = cur_vowel.as_deref() {
+                        out.push(format!("{prev_form} {cur}"));
+                    }
                 }
             }
             if let Some(cur) = cur_vowel.as_deref() {
@@ -300,6 +305,43 @@ fn hiragana_to_romaji(text: &str) -> Option<String> {
         return None;
     }
     Some(out)
+}
+
+/// 元音的全部写法：罗马音（`a`）与平假名（`あ`）。
+/// VCV 音源的前接部分两种都存在，候选必须都试，否则纯假名音源会整首未命中。
+fn prev_forms(vowel: &str) -> Vec<String> {
+    let mut out = vec![vowel.to_string()];
+    let kana = match vowel {
+        "a" => Some("あ"),
+        "i" => Some("い"),
+        "u" => Some("う"),
+        "e" => Some("え"),
+        "o" => Some("お"),
+        "n" => Some("ん"),
+        _ => None,
+    };
+    if let Some(k) = kana {
+        out.push(k.to_string());
+    } else if let Some(ro) = hiragana_to_romaji(vowel) {
+        // 传进来的是假名（あ），补上罗马音（a）
+        if ro != vowel {
+            out.push(ro);
+        }
+    }
+    out
+}
+
+/// 别名归一化：UTAU 音源常用全角连字符与全角空格，统一成半角再比对。
+fn normalize_alias(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '－' | '−' | '—' | '‐' | '–' => '-',
+            '　' | '\u{00A0}' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// 读音的可选写法（原文、假名、罗马音），供音素器交叉匹配。
@@ -518,6 +560,41 @@ mod tests {
 
         let bank = OtoBank::parse("a.wav=a,0,0,0,0,0\na.wav=a k,0,0,0,0,0\n");
         assert_eq!(detect_kind(&bank), BankKind::Cvvc);
+    }
+
+    #[test]
+    fn resolves_kana_prefixed_vcv_alias() {
+        // 日式 VCV 音源前接写假名（あ か），歌词却常是罗马音（a / ka）。
+        // 只按罗马音拼前接会整首未命中，这是「所有音符都找不到别名」的根因。
+        let dir = std::env::temp_dir().join("nanofish-vb-kana-vcv");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "a.wav=- か,0,0,0,0,0\na.wav=あ か,0,0,0,0,0\na.wav=い か,0,0,0,0,0\n",
+        )
+        .unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.resolve(None, "か").as_deref(), Some("- か"));
+        assert_eq!(vb.resolve(Some("あ"), "か").as_deref(), Some("あ か"));
+        assert_eq!(vb.resolve(Some("a"), "か").as_deref(), Some("あ か"));
+        assert_eq!(vb.resolve(Some("い"), "か").as_deref(), Some("い か"));
+        assert_eq!(vb.resolve(Some("a"), "ka").as_deref(), Some("あ か"));
+    }
+
+    #[test]
+    fn normalizes_fullwidth_alias_separators() {
+        // 全角连字符 `－ か` 与全角空格是 UTAU 音源的常见写法，
+        // 归一化后必须能和半角候选匹配上。
+        let dir = std::env::temp_dir().join("nanofish-vb-fullwidth");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "a.wav=－ か,0,0,0,0,0\na.wav=あ　か,0,0,0,0,0\n",
+        )
+        .unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.resolve(None, "か").as_deref(), Some("- か"));
+        assert_eq!(vb.resolve(Some("あ"), "か").as_deref(), Some("あ か"));
     }
 
     #[test]

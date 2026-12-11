@@ -28,6 +28,30 @@ impl From<std::io::Error> for WavError {
     }
 }
 
+/// ITU-T G.711 A-law → 归一化浮点。
+fn alaw_to_f32(byte: u8) -> f32 {
+    let a = byte ^ 0x55;
+    let sign = if a & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exponent = ((a >> 4) & 0x07) as i32;
+    let mantissa = (a & 0x0F) as i32;
+    let magnitude = if exponent == 0 {
+        (mantissa << 4) + 8
+    } else {
+        ((mantissa << 4) + 264) << (exponent - 1)
+    };
+    sign * magnitude as f32 / 32768.0
+}
+
+/// ITU-T G.711 μ-law → 归一化浮点。
+fn ulaw_to_f32(byte: u8) -> f32 {
+    let u = !byte;
+    let sign = if u & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exponent = ((u >> 4) & 0x07) as i32;
+    let mantissa = (u & 0x0F) as i32;
+    let magnitude = (((mantissa << 3) + 132) << exponent) - 132;
+    sign * magnitude as f32 / 32768.0
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wav {
     pub sample_rate: u32,
@@ -89,32 +113,97 @@ impl Wav {
 
         let channels = channels as usize;
         let mut samples = Vec::new();
+        // UTAU 音源格式很杂：PCM 8/16/24/32、IEEE float32/64、A-law、μ-law 都有人用。
+        // 只认 PCM16 会让大量音源整首静音，所以这里全部支持。
+        let bytes_per_sample = (bits as usize + 7) / 8;
+        let frame_bytes = bytes_per_sample.checked_mul(channels).unwrap_or(0);
+        if frame_bytes == 0 {
+            return Err(WavError::Format(format!("bits={bits} 无效")));
+        }
+
         match (format, bits) {
-            (1, 16) => {
-                let frame_bytes = 2 * channels;
+            // PCM 8-bit 是无符号（0..255），其余位深是有符号
+            (1, 8) => {
                 for frame in data.chunks_exact(frame_bytes) {
                     let mut acc = 0.0f32;
                     for c in 0..channels {
-                        let v = i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]);
+                        let v = frame[c] as f32;
+                        acc += (v - 128.0) / 128.0;
+                    }
+                    samples.push(acc / channels as f32);
+                }
+            }
+            (1, 16) => {
+                for frame in data.chunks_exact(frame_bytes) {
+                    let mut acc = 0.0f32;
+                    for c in 0..channels {
+                        let o = c * 2;
+                        let v = i16::from_le_bytes([frame[o], frame[o + 1]]);
                         acc += v as f32 / 32768.0;
                     }
                     samples.push(acc / channels as f32);
                 }
             }
-            (3, 32) => {
-                let frame_bytes = 4 * channels;
+            (1, 24) => {
                 for frame in data.chunks_exact(frame_bytes) {
                     let mut acc = 0.0f32;
                     for c in 0..channels {
-                        let b = &frame[c * 4..c * 4 + 4];
-                        acc += f32::from_le_bytes(b.try_into().unwrap());
+                        let o = c * 3;
+                        // 小端三字节，符号扩展到 32 位
+                        let raw = (frame[o] as i32) | ((frame[o + 1] as i32) << 8) | ((frame[o + 2] as i32) << 16);
+                        let v = if raw & 0x800000 != 0 { raw | !0xFFFFFF } else { raw };
+                        acc += v as f32 / 8_388_608.0;
+                    }
+                    samples.push(acc / channels as f32);
+                }
+            }
+            (1, 32) => {
+                for frame in data.chunks_exact(frame_bytes) {
+                    let mut acc = 0.0f32;
+                    for c in 0..channels {
+                        let o = c * 4;
+                        let v = i32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
+                        acc += v as f32 / 2_147_483_648.0;
+                    }
+                    samples.push(acc / channels as f32);
+                }
+            }
+            (3, 32) => {
+                for frame in data.chunks_exact(frame_bytes) {
+                    let mut acc = 0.0f32;
+                    for c in 0..channels {
+                        let o = c * 4;
+                        acc += f32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
+                    }
+                    samples.push(acc / channels as f32);
+                }
+            }
+            (3, 64) => {
+                for frame in data.chunks_exact(frame_bytes) {
+                    let mut acc = 0.0f32;
+                    for c in 0..channels {
+                        let o = c * 8;
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&frame[o..o + 8]);
+                        acc += f64::from_le_bytes(b) as f32;
+                    }
+                    samples.push(acc / channels as f32);
+                }
+            }
+            // A-law / μ-law：UTAU 老音源偶见，查表解码
+            (6, 8) | (7, 8) => {
+                let is_alaw = format == 6;
+                for frame in data.chunks_exact(frame_bytes) {
+                    let mut acc = 0.0f32;
+                    for c in 0..channels {
+                        acc += if is_alaw { alaw_to_f32(frame[c]) } else { ulaw_to_f32(frame[c]) };
                     }
                     samples.push(acc / channels as f32);
                 }
             }
             _ => {
                 return Err(WavError::Format(format!(
-                    "暂不支持 format={format} bits={bits}（仅 PCM16 / float32）"
+                    "暂不支持 format={format} bits={bits}"
                 )))
             }
         }
@@ -206,4 +295,88 @@ mod tests {
     fn rejects_garbage() {
         assert!(Wav::parse(b"not a wav file at all").is_err());
     }
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    /// 构造一个最小 WAV 头 + 指定格式的数据块。
+    fn build(format: u16, bits: u16, channels: u16, rate: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        let riff_size = 36 + payload.len() as u32;
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&format.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        let byte_rate = rate * channels as u32 * (bits as u32 / 8);
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&(channels * (bits / 8)).to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn decodes_pcm24() {
+        // 0x400000 = 半幅正峰，0xC00000 = 半幅负峰
+        let payload = [0x00, 0x00, 0x40, 0x00, 0x00, 0xC0];
+        let w = Wav::parse(&build(1, 24, 1, 44_100, &payload)).unwrap();
+        assert_eq!(w.samples.len(), 2);
+        assert!((w.samples[0] - 0.5).abs() < 0.01, "got {}", w.samples[0]);
+        assert!((w.samples[1] + 0.5).abs() < 0.01, "got {}", w.samples[1]);
+    }
+
+    #[test]
+    fn decodes_pcm8_unsigned() {
+        // 8-bit PCM 以 128 为零点
+        let payload = [192u8, 64u8];
+        let w = Wav::parse(&build(1, 8, 1, 44_100, &payload)).unwrap();
+        assert!((w.samples[0] - 0.5).abs() < 0.01, "got {}", w.samples[0]);
+        assert!((w.samples[1] + 0.5).abs() < 0.01, "got {}", w.samples[1]);
+    }
+
+    #[test]
+    fn decodes_pcm32() {
+        let payload = [0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xC0];
+        let w = Wav::parse(&build(1, 32, 1, 44_100, &payload)).unwrap();
+        assert!((w.samples[0] - 0.5).abs() < 0.01, "got {}", w.samples[0]);
+        assert!((w.samples[1] + 0.5).abs() < 0.01, "got {}", w.samples[1]);
+    }
+
+    #[test]
+    fn decodes_float64() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0.5f64.to_le_bytes());
+        payload.extend_from_slice(&(-0.25f64).to_le_bytes());
+        let w = Wav::parse(&build(3, 64, 1, 44_100, &payload)).unwrap();
+        assert!((w.samples[0] - 0.5).abs() < 0.001);
+        assert!((w.samples[1] + 0.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn alaw_and_ulaw_match_reference() {
+        // 参考值由 ITU-T G.711 公式算得：A-law 0xAA ≈ -0.9844，
+        // μ-law 0x00 ≈ -0.9803。用这两个字节可以验证解码表而不是"非零即可"。
+        let alaw = Wav::parse(&build(6, 8, 1, 8_000, &[0xAA])).unwrap();
+        assert!((alaw.samples[0] + 0.9844).abs() < 0.01, "alaw got {}", alaw.samples[0]);
+
+        let ulaw = Wav::parse(&build(7, 8, 1, 8_000, &[0x00])).unwrap();
+        assert!((ulaw.samples[0] + 0.9803).abs() < 0.01, "ulaw got {}", ulaw.samples[0]);
+    }
+
+    #[test]
+    fn stereo_averages_channels() {
+        // 左右分别是 +0.5 / -0.5，混成单声道应为 0
+        let payload = [0x00, 0x40, 0x00, 0xC0];
+        let w = Wav::parse(&build(1, 16, 2, 44_100, &payload)).unwrap();
+        assert_eq!(w.samples.len(), 1);
+        assert!(w.samples[0].abs() < 0.001, "got {}", w.samples[0]);
+    }
+}
 }

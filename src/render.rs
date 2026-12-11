@@ -166,8 +166,18 @@ where
                 .or_else(|| bank.find(alias))
         });
         // 促音没有专门别名时，退回 "cl"
-        if entry.is_none() && (lyric.starts_with('っ') || lyric.starts_with('ッ')) {
+        let is_sokuon = lyric.starts_with('っ') || lyric.starts_with('ッ');
+        if entry.is_none() && is_sokuon {
             entry = bank.find("cl").or_else(|| bank.find("っ"));
+        }
+
+        // 音源压根没录促音（很多 CV 音源如此）时静默跳过。
+        // UTAU 的做法是把促音视为「无声的休止」，不该当成错误——
+        // 否则整首歌会刷几十条"找不到别名"，掩盖真正的失败。
+        if entry.is_none() && is_sokuon {
+            out.skipped_notes += 1;
+            prev_lyric = Some(lyric.to_string());
+            continue;
         }
 
         let Some(entry) = entry else {
@@ -897,5 +907,39 @@ PBY=12,12
         ];
         assert!(pitch_at(&j, 99.0).abs() < 1e-6, "J 形段内不应变化");
         assert!((pitch_at(&j, 100.0) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sokuon_without_alias_is_skipped_silently() {
+        // 很多 CV 音源没有录促音。UTAU 把它当无声休止，
+        // 这里也不该刷"找不到别名"的警告——那会把真正的失败淹掉。
+        let dir = std::env::temp_dir().join("nanofish-sokuon-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "a.wav=a,0,0,0,0,0\na.wav=- あ,0,0,0,0,0\na.wav=あ か,0,0,0,0,0\n",
+        )
+        .unwrap();
+        // 生成一段 1kHz 正弦作为采样
+        let sr = 44_100u32;
+        let mut samples = Vec::new();
+        for i in 0..sr / 2 {
+            let t = i as f32 / sr as f32;
+            samples.push((t * 1000.0 * std::f32::consts::TAU).sin() * 0.5);
+        }
+        crate::wav::Wav { sample_rate: sr, samples }.save(dir.join("a.wav")).unwrap();
+
+        let bank = OtoBank::load(dir.join("oto.ini")).unwrap();
+        let vb = crate::voicebank::Voicebank::open(&dir).unwrap();
+        let ust = "\n[#SETTING]\nTempo=120.00\nTracks=1\n[#0000]\nLength=480\nLyric=あ\nNoteNum=60\n[#0001]\nLength=240\nLyric=っ\nNoteNum=60\n[#0002]\nLength=480\nLyric=か\nNoteNum=60\n";
+        let project = crate::ust::UstProject::parse(ust).unwrap();
+        let out = render_from_dir_with_voicebank(
+            &project, &bank, &vb, &dir, &RenderOptions::default());
+
+        assert!(out.rendered_notes >= 2, "rendered={}", out.rendered_notes);
+        assert!(
+            !out.warnings.iter().any(|w| w.contains("找不到别名")),
+            "促音不该报找不到别名: {:?}", out.warnings
+        );
     }
 }

@@ -18,7 +18,7 @@ use crate::oto::OtoBank;
 use crate::ust::UstProject;
 
 /// 渲染参数。
-#[derive(Debug, Clone)]
+/// 含进度回调（闭包），所以不派生 Debug / Clone，改为手写实现。
 pub struct RenderOptions {
     pub sample_rate: u32,
     /// UTAU 固定 480 tick / 拍。
@@ -27,7 +27,12 @@ pub struct RenderOptions {
     pub origin_note: i32,
     /// 休止处插入的呼吸音别名（如 `br` / `息`），None 表示不插。
     pub breath_alias: Option<String>,
+    /// 进度回调：已处理音符数 / 总音符数。宿主用它画进度条。
+    pub progress: Option<ProgressFn>,
 }
+
+/// 进度回调类型：`(已处理, 总数)`。
+pub type ProgressFn = Box<dyn Fn(usize, usize) + Send + Sync>;
 
 impl Default for RenderOptions {
     fn default() -> Self {
@@ -36,6 +41,32 @@ impl Default for RenderOptions {
             ticks_per_beat: 480,
             origin_note: 60,
             breath_alias: None,
+            progress: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RenderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderOptions")
+            .field("sample_rate", &self.sample_rate)
+            .field("ticks_per_beat", &self.ticks_per_beat)
+            .field("origin_note", &self.origin_note)
+            .field("breath_alias", &self.breath_alias)
+            .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
+}
+
+impl Clone for RenderOptions {
+    fn clone(&self) -> Self {
+        Self {
+            sample_rate: self.sample_rate,
+            ticks_per_beat: self.ticks_per_beat,
+            origin_note: self.origin_note,
+            breath_alias: self.breath_alias.clone(),
+            // 闭包无法 Clone：克隆出的副本不带进度回调
+            progress: None,
         }
     }
 }
@@ -99,8 +130,20 @@ where
 
     let mut prev_lyric: Option<String> = None;
     let notes = expand_cvvc(project, voicebank, &tempo_map, opts.ticks_per_beat);
+    // 同一时刻只允许一个音符在唱：后一个音符的起点若早于前一个的终点，
+    // 就把前一个截断（多轨尚未实现，重叠会让两段声音叠在一起变成双重唱）。
+    let notes = trim_overlaps(&notes);
+
+    let total_notes = notes.len();
+    let mut done_notes = 0usize;
 
     for note in &notes {
+        // 进度：每处理完一个音符报一次（宿主据此画进度条）
+        if let Some(cb) = &opts.progress {
+            cb(done_notes, total_notes);
+        }
+        done_notes += 1;
+
         if note.is_rest() {
             // 呼吸：休止段前 80% 放一段呼吸音（有对应别名才做）
             if let Some(alias) = &opts.breath_alias {
@@ -327,6 +370,10 @@ where
         }
     }
 
+    if let Some(cb) = &opts.progress {
+        cb(total_notes, total_notes);
+    }
+
     // 叠加后若超过满刻度，整体缩放而不是硬削波（避免失真）
     let peak = out.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     if peak > 0.99 {
@@ -342,6 +389,31 @@ where
 ///
 /// 采用常见的 ADSR 解读：从 (0, v1) 保持到 p1，在 p2 到达 v2，
 /// 保持到 p3 的 v3，再在结尾衰减到 v4；p/v 都是 0..100 的百分比。
+/// 去掉音符在时间上的重叠：按起点排序，后一个音符的起点若早于
+/// 前一个的终点，则把前一个的时值截到「下一个起点」。
+/// 休止符也参与裁剪——它们不发声，但同样占用时间，不能和相邻音符叠在一起。
+///
+/// 这一步保证「同一时刻只有一个音符在演唱」。引擎的混音是直接相加
+/// （`*dst += *s`），不裁剪的话重叠处会出现两个音同时响。
+fn trim_overlaps(notes: &[crate::ust::UstNote]) -> Vec<crate::ust::UstNote> {
+    let mut out: Vec<crate::ust::UstNote> = notes.to_vec();
+    // 按起点稳定排序，起点相同则保持原顺序
+    out.sort_by_key(|n| n.start_tick);
+
+    for i in 0..out.len().saturating_sub(1) {
+        let next_start = out[i + 1].start_tick;
+        let cur = &mut out[i];
+        if cur.start_tick + cur.length_ticks > next_start {
+            let available = next_start.saturating_sub(cur.start_tick);
+            cur.length_ticks = available;
+        }
+    }
+
+    // 截断后长度为 0 的音符直接丢掉（否则会渲染出空段）
+    out.retain(|n| n.length_ticks > 0);
+    out
+}
+
 /// UTAU 对这个字段的实现有多个流派，这里选择最常见的一种并保持可预测。
 /// CVVC：把音符拆成「VC 过渡 + CV 主体」两个片段。
 fn expand_cvvc(
@@ -941,5 +1013,37 @@ PBY=12,12
             !out.warnings.iter().any(|w| w.contains("找不到别名")),
             "促音不该报找不到别名: {:?}", out.warnings
         );
+    }
+
+    #[test]
+    fn trims_overlapping_notes_so_only_one_sings() {
+        // 引擎混音是直接相加（*dst += *s）。若两个音符时间重叠，
+        // 会出现两个音同时响（双重唱）。trim_overlaps 必须把前一个截断。
+        let a = crate::ust::UstNote {
+            index: 0, start_tick: 0, length_ticks: 960, lyric: "a".into(),
+            note_num: 60, velocity: None, intensity: None, modulation: None,
+            pre_utterance: None, voice_overlap: None, tempo: None, flags: None,
+            pitch: None, envelope: None, vibrato: None,
+            extras: Default::default(), raw_lines: Vec::new(),
+        };
+        let mut b = a.clone();
+        b.index = 1;
+        b.start_tick = 480;
+        b.length_ticks = 480;
+        b.lyric = "i".into();
+
+        let trimmed = trim_overlaps(&[a.clone(), b.clone()]);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0].start_tick, 0);
+        assert_eq!(trimmed[0].length_ticks, 480, "前一个应被截到下一个起点");
+        assert_eq!(trimmed[1].start_tick, 480);
+        assert_eq!(trimmed[1].length_ticks, 480, "后一个不受影响");
+
+        // 不重叠的音符不应被改动
+        let mut c = a.clone();
+        c.start_tick = 960;
+        let untouched = trim_overlaps(&[a.clone(), c]);
+        assert_eq!(untouched[0].length_ticks, 960);
+        assert_eq!(untouched[1].length_ticks, 960);
     }
 }

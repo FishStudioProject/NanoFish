@@ -289,6 +289,7 @@ pub unsafe extern "C" fn nanofish_render_ust(
     // 有音源目录时走音素器（VCV/CVVC 组合别名），失败则退回精确匹配
     let mut opts = opts;
     opts.breath_alias = BREATH_ALIAS.lock().ok().and_then(|g| g.clone());
+    opts.progress = progress_from_global();
     let result = match crate::voicebank::Voicebank::open(&voice_dir) {
         Ok(vb) => crate::render::render_from_dir_with_voicebank(&project, &bank, &vb, &voice_dir, &opts),
         Err(_) => crate::render::render_from_dir(&project, &bank, &voice_dir, &opts),
@@ -349,6 +350,7 @@ pub unsafe extern "C" fn nanofish_render_notes(
         ..Default::default()
     };
     opts.breath_alias = BREATH_ALIAS.lock().ok().and_then(|g| g.clone());
+    opts.progress = progress_from_global();
     let result = match crate::voicebank::Voicebank::open(&voice_dir) {
         Ok(vb) => crate::render::render_from_dir_with_voicebank(&project, &bank, &vb, &voice_dir, &opts),
         Err(_) => crate::render::render_from_dir(&project, &bank, &voice_dir, &opts),
@@ -559,6 +561,33 @@ pub extern "C" fn nanofish_last_warnings() -> *const std::ffi::c_char {
 
 /// 全局呼吸音别名（None = 不插呼吸）。
 static BREATH_ALIAS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 全局渲染进度回调：`extern "C" fn(done: usize, total: usize)`。
+/// 宿主注册后，每次渲染都会按音符进度回调，用于画进度条。
+type ProgressCb = unsafe extern "C" fn(usize, usize);
+
+static PROGRESS_CB: std::sync::Mutex<Option<ProgressCb>> = std::sync::Mutex::new(None);
+
+/// 注册渲染进度回调；传 NULL 关闭。
+/// 回调在渲染线程里同步调用，宿主不要在里面做耗时操作。
+#[no_mangle]
+pub unsafe extern "C" fn nanofish_set_progress_callback(cb: Option<ProgressCb>) -> i32 {
+    match PROGRESS_CB.lock() {
+        Ok(mut guard) => {
+            *guard = cb;
+            NF_OK
+        }
+        Err(_) => NF_ERR_NULL_POINTER,
+    }
+}
+
+/// 把全局进度回调包装成 `RenderOptions::progress`。
+fn progress_from_global() -> Option<crate::render::ProgressFn> {
+    let cb = (*PROGRESS_CB.lock().ok()?)?;
+    Some(Box::new(move |done, total| unsafe {
+        cb(done, total);
+    }))
+}
 
 /// 设置呼吸音别名（如 `br`）；传 NULL 关闭。返回 0 成功。
 #[no_mangle]

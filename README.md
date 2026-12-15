@@ -6,6 +6,10 @@ ColorfulVoice 的纯 Rust 计算引擎：UST / oto.ini 解析、WSOLA 变调与�
 
 > 交接说明：见 [docs/HANDOVER.md](docs/HANDOVER.md)。
 
+## 许可证
+
+**LGPL-3.0-or-later**，见 [LICENSE](LICENSE)；LGPL-3.0 以 GPL-3.0 为基础，完整条款见 [COPYING](COPYING)。
+
 ## 构建
 
 ```bash

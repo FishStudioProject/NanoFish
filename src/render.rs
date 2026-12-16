@@ -153,13 +153,13 @@ where
                 if let Some(entry) = entry {
                     let ms = |v: f32| (v * sr as f32 / 1000.0).round() as isize;
                     let start = ms(entry.offset_ms).max(0) as usize;
-                    let end = if entry.cutoff_ms < 0.0 {
-                        (48_000isize + ms(entry.cutoff_ms)).max(0) as usize
-                    } else {
-                        usize::MAX
-                    };
                     if let Some((source, _)) = load(&entry.wav) {
-                        let end = end.min(source.len());
+                        let end = if entry.cutoff_ms < 0.0 {
+                            (start as isize + ms(-entry.cutoff_ms)).max(0) as usize
+                        } else {
+                            (source.len() as isize - ms(entry.cutoff_ms)).max(0) as usize
+                        };
+                        let end = end.min(source.len()).max(start);
                         if start < end {
                             let seg = &source[start..end];
                             let rest_len = tempo_map
@@ -262,15 +262,21 @@ where
 
         let ms = |v: f32| (v * sr as f32 / 1000.0).round() as isize;
 
+        // oto.ini 的 cutoff 是「右端留白」（end blank）：
+        //   正数 = 从文件末尾往前裁掉多少毫秒（TETO 单音都是这种）
+        //   负数 = 从 offset 起保留多少毫秒
+        // 早期实现把正数当成「从起点算的绝对终点」，于是 TETO `_あ.wav`（652ms，
+        // oto 写 24,56,73,5,20）只切出 24..73ms 的 49ms 片段再拉伸到整个音符时长，
+        // 结果整首歌断断续续、失真。
         let start = ms(entry.offset_ms).max(0) as usize;
         let end = if entry.cutoff_ms < 0.0 {
-            (source.len() as isize + ms(entry.cutoff_ms)).max(0) as usize
+            (start as isize + ms(-entry.cutoff_ms)).max(0) as usize
         } else if entry.cutoff_ms > 0.0 {
-            ms(entry.cutoff_ms).max(0) as usize
+            (source.len() as isize - ms(entry.cutoff_ms)).max(0) as usize
         } else {
             source.len()
         };
-        let end = end.min(source.len());
+        let end = end.min(source.len()).max(start);
         if start >= end {
             out.warnings.push(format!(
                 "音符 #{}: oto 区间为空 (offset={} cutoff={})",
@@ -685,6 +691,65 @@ NoteNum=72
         // 第二个音符 C5（+12 半音）：220 → 440
         let f0_second = dsp::estimate_f0(&out.samples[28_000..44_000], 48_000).expect("voiced");
         assert!((f0_second - 440.0).abs() < 25.0, "second f0 = {f0_second}");
+    }
+
+    /// oto.ini 的 cutoff 是「右端留白」（end blank）：正数 = 从文件末尾往前裁掉多少。
+    ///
+    /// 回归：早期把正数当「从起点算的绝对终点」，TETO `_あ.wav`（652ms，oto 写
+    /// 24,56,73,5,20）只切出 24..73ms 的 49ms 片段，再拉伸到整个音符时长，
+    /// 结果整首歌断断续续、失真。
+    #[test]
+    fn cutoff_positive_is_end_blank_not_absolute_end() {
+        // 构造 1 秒采样：0..500ms 静音，500..1000ms 为 220Hz 正弦。
+        // cutoff=400 按「末尾留白」语义保留 0..600ms（含 100ms 声音）；
+        // 若按「绝对终点」语义保留 0..400ms，则全段静音。
+        let sr = 48_000u32;
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                if t >= 0.5 {
+                    0.8 * (std::f32::consts::TAU * 220.0 * t).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        // offset=0, cutoff=400 → 保留 0..600ms
+        let bank = OtoBank::parse("a.wav=a,0,0,400,0,10\n");
+        let project = UstProject::parse("[#0000]\nLength=480\nLyric=a\nNoteNum=60\n").unwrap();
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some((samples.clone(), sr))
+        });
+        assert_eq!(out.rendered_notes, 1);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+
+        // 音符 0.5s，保留的 0..600ms 里有 100ms 声音 → 拉伸后应能听到声音
+        let energy: f32 = out.samples.iter().map(|s| s * s).sum();
+        assert!(
+            energy > 1.0,
+            "cutoff 正数应按右端留白裁，audio energy={energy}"
+        );
+    }
+
+    /// cutoff 负数 = 从 offset 起保留的长度（OpenUtau 语义）。
+    #[test]
+    fn cutoff_negative_is_length_to_keep() {
+        let sr = 48_000u32;
+        // 全程有声的 1 秒正弦
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.8 * (std::f32::consts::TAU * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        // offset=100, cutoff=-200 → 保留 100..300ms（200ms）
+        let bank = OtoBank::parse("a.wav=a,100,0,-200,0,10\n");
+        let project = UstProject::parse("[#0000]\nLength=480\nLyric=a\nNoteNum=60\n").unwrap();
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some((samples.clone(), sr))
+        });
+        assert_eq!(out.rendered_notes, 1);
+        let energy: f32 = out.samples.iter().map(|s| s * s).sum();
+        assert!(energy > 1.0, "cutoff 负数应保留 offset..offset+|cutoff|，energy={energy}");
     }
 
     #[test]

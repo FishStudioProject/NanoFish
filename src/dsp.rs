@@ -142,8 +142,13 @@ fn best_match(input: &[f32], target: usize, natural: usize, search: usize, sim: 
         return lo;
     }
 
-    let mut best = lo;
-    let mut best_corr = f64::MIN;
+    // 先以理论位置 target 作为基准候选：静音段里所有候选的相关度都是 0，
+    // 若用 `f64::MIN` 起手，循环会把 best 定成最左边的 lo（= target - search），
+    // 于是 prev_in 每帧只前进 hop_in - search，时间映射越漂越偏，
+    // 前导静音长的采样（例如 TETO エクストラ `_xか.wav`，声音在 1650ms 才开始）
+    // 会整段被丢掉。以 target 为默认值后，相关度全 0 时位置保持理论前进量。
+    let mut best = target.min(hi).max(lo);
+    let mut best_corr = norm_corr(input, natural, best, sim);
     let step = 2; // 2 采样点一步，够用且省一半计算
     let mut cand = lo;
     while cand <= hi {

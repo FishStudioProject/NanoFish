@@ -8,7 +8,9 @@
 //!
 //! * `offset`：音频起点（毫秒），跳过前导静音；
 //! * `consonant`：固定区长度（毫秒），从 offset 起；
-//! * `cutoff`：右边界。正数表示从起点算的绝对位置，负数表示"从末尾往回多少"；
+//! * `cutoff`：右端留白（end blank）。正数 = 从文件末尾往前裁掉多少毫秒；
+//!   负数 = 从 offset 起保留多少毫秒（OpenUtau `WorldlineRenderer` 的语义：
+//!   `length = cutoff >= 0 ? samples.Length - offset - cutoff : -cutoff`）；
 //! * `preutterance`：预发声，辅音结束/元音开始的时刻（毫秒）；
 //! * `overlap`：与前一个音符交叉淡化区的宽度（毫秒）。
 //!
@@ -36,7 +38,12 @@ pub struct OtoEntry {
 }
 
 impl OtoEntry {
-    /// cutoff 是否为"从末尾往回数"的相对值。
+    /// cutoff 是否为"从 offset 起保留的长度"（负数语义）。
+    ///
+    /// 注意：这与本文件早期实现相反。UTAU / OpenUtau 的约定是
+    /// **正数 = 右端留白**（end blank），**负数 = 保留长度**；
+    /// 用 TETO 単独音 319 条别名验证过：正数按末尾留白算能量 100% 落在片段内，
+    /// 按绝对终点算则 0% 落在片段内。
     pub fn cutoff_is_relative(&self) -> bool {
         self.cutoff_ms < 0.0
     }

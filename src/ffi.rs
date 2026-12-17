@@ -652,12 +652,21 @@ pub unsafe extern "C" fn nanofish_save_ust(
     extras: *const u8,
     extras_len: usize,
 ) -> i32 {
-    if path.is_null() || notes.is_null() {
+    if path.is_null() {
         set_last_error("nanofish_save_ust: null pointer");
         return NF_ERR_NULL_POINTER;
     }
+    // 空工程（0 音符）时宿主 `fixed` 拿到的是 null 指针，不能因此报错。
+    if notes.is_null() && count > 0 {
+        set_last_error("nanofish_save_ust: null notes with non-zero count");
+        return NF_ERR_NULL_POINTER;
+    }
     let path = CStr::from_ptr(path).to_string_lossy().into_owned();
-    let note_slice = std::slice::from_raw_parts(notes, count);
+    let note_slice: &[NfNote] = if count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(notes, count)
+    };
     let blob: &[u8] = if extras.is_null() || extras_len == 0 {
         &[]
     } else {
@@ -876,9 +885,11 @@ pub unsafe extern "C" fn nanofish_load_ust(path: *const c_char, out: *mut NfUstD
                     let mut extras = String::new();
                     for line in &n.raw_lines {
                         let key = line.split('=').next().unwrap_or("").trim();
+                        // 只跳过由几何字段生成的 Length/Delta/Duration/Lyric/NoteNum；
+                        // Tempo 是曲中变速，必须原样保留，否则存一次盘速度变化就没了。
                         if matches!(
                             key,
-                            "Length" | "Delta" | "Duration" | "Lyric" | "NoteNum" | "Tempo"
+                            "Length" | "Delta" | "Duration" | "Lyric" | "NoteNum"
                         ) {
                             continue;
                         }
@@ -1090,6 +1101,19 @@ mod tests {
         let rc = unsafe { nanofish_load_ust(path.as_ptr(), &mut data) };
         assert_eq!(rc, NF_ERR_IO);
         assert!(data.notes.is_null());
+    }
+
+    #[test]
+    fn saves_empty_project() {
+        // 空工程保存时 C# 的 fixed 会给出 null 指针，不能因此报错
+        let out = CString::new("/tmp/nanofish-empty.ust").unwrap();
+        let rc = unsafe {
+            nanofish_save_ust(out.as_ptr(), 120.0, std::ptr::null(), 0, std::ptr::null(), 0)
+        };
+        assert_eq!(rc, NF_OK);
+        let text = std::fs::read_to_string("/tmp/nanofish-empty.ust").unwrap();
+        assert!(text.contains("[#SETTING]"));
+        assert!(text.contains("[#TRACKEND]"));
     }
 
     #[test]

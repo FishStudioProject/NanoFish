@@ -344,7 +344,7 @@ where
 
         // UST 的音量包络（Envelope）
         if let Some(env) = &note.envelope {
-            apply_envelope(&mut rendered, env);
+            apply_envelope(&mut rendered, env, sr);
         }
 
         // 交界处按 oto overlap 做汉宁淡入淡出，近似 UTAU 的交叉淡化
@@ -485,34 +485,53 @@ fn is_kana(c: char) -> bool {
     matches!(c as u32, 0x3041..=0x309F | 0x30A1..=0x30FF)
 }
 
-fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope) {
+fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope, sample_rate: u32) {
     if buf.is_empty() {
         return;
     }
-    let len = buf.len() as f32;
-    let clamp_pct = |v: f32| (v / 100.0).clamp(0.0, 1.0);
-    let p1 = clamp_pct(env.p1);
-    let p2 = clamp_pct(env.p2).max(p1);
-    let p3 = clamp_pct(env.p3).max(p2);
-    let p4 = clamp_pct(env.p4.unwrap_or(env.p3)).max(p3);
-    let p5 = clamp_pct(env.p5.unwrap_or(100.0)).max(p4);
-    let v = |x: f32| (x / 100.0).clamp(0.0, 4.0);
-    let v5 = v(env.v5.unwrap_or(env.v4));
+    // UTAU 语义：p1/p2/p3/p4/p5 都是**毫秒**，不是音符长度的百分比。
+    //   p1 从音符起点算；p2 从 p1 算；p5 从 p2 算；p4 从音符终点算；p3 从 p4 算。
+    //   v1..v5 是 0~200 的百分比（100 = 原音量）。
+    // 旧实现把 p 当百分比，默认包络 0,5,35,0,100,100,0 会让音符 35% 之后全静音。
+    let sr = sample_rate.max(1) as f32;
+    let dur_ms = buf.len() as f32 / sr * 1000.0;
+    let gain_of = |v: f32| (v / 100.0).clamp(0.0, 4.0);
+
+    let x1 = env.p1.max(0.0);
+    let x2 = x1 + env.p2.max(0.0);
+    let x4 = (dur_ms - env.p4.unwrap_or(0.0).max(0.0)).max(0.0);
+    let x3 = (x4 - env.p3.max(0.0)).max(0.0);
+    let x5 = x2 + env.p5.unwrap_or(0.0).max(0.0);
+
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(5);
+    pts.push((x1, gain_of(env.v1)));
+    pts.push((x2.max(x1), gain_of(env.v2)));
+    if env.p5.is_some() {
+        let v5 = env.v5.unwrap_or(env.v3);
+        pts.push((x5.max(x2).max(x1), gain_of(v5)));
+    }
+    let after = pts.last().map(|(x, _)| *x).unwrap_or(0.0);
+    pts.push((x3.max(after), gain_of(env.v3)));
+    let after = pts.last().map(|(x, _)| *x).unwrap_or(0.0);
+    pts.push((x4.max(after), gain_of(env.v4)));
 
     for (i, sample) in buf.iter_mut().enumerate() {
-        let t = i as f32 / len;
-        let gain = if t <= p1 {
-            v(env.v1)
-        } else if t <= p2 {
-            lerp(v(env.v1), v(env.v2), (t - p1) / (p2 - p1).max(1e-6))
-        } else if t <= p3 {
-            lerp(v(env.v2), v(env.v3), (t - p2) / (p3 - p2).max(1e-6))
-        } else if t <= p4 {
-            lerp(v(env.v3), v(env.v4), (t - p3) / (p4 - p3).max(1e-6))
-        } else if t <= p5 {
-            lerp(v(env.v4), v5, (t - p4) / (p5 - p4).max(1e-6))
+        let t = i as f32 / sr * 1000.0;
+        let gain = if t <= pts[0].0 {
+            pts[0].1
+        } else if t >= pts[pts.len() - 1].0 {
+            pts[pts.len() - 1].1
         } else {
-            v5
+            let mut g = pts[pts.len() - 1].1;
+            for w in pts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if t <= b.0 {
+                    let span = (b.0 - a.0).max(1e-6);
+                    g = lerp(a.1, b.1, (t - a.0) / span);
+                    break;
+                }
+            }
+            g
         };
         *sample *= gain;
     }
@@ -813,10 +832,15 @@ Envelope=0,5,35,0,100,100,0
         let n = out.samples.len();
         // 起音处 v1 = 0
         assert!(out.samples[0].abs() < 0.02, "head = {}", out.samples[0]);
-        // 中段（5%~35% 之后）保持 100%
+        // 中段保持 100%
         let mid = &out.samples[n / 4..n / 2];
         let rms = (mid.iter().map(|s| s * s).sum::<f32>() / mid.len() as f32).sqrt();
         assert!(rms > 0.1, "mid rms = {rms}");
+        // p 是毫秒不是百分比：默认包络 0,5,35,0,100,100,0 只在最后 35ms 淡出，
+        // 80%~90% 处必须还有声音（旧实现把 35% 之后整段静音）
+        let late = &out.samples[n * 4 / 5..n * 9 / 10];
+        let rms_late = (late.iter().map(|s| s * s).sum::<f32>() / late.len() as f32).sqrt();
+        assert!(rms_late > 0.1, "80%~90% 处不该静音: rms = {rms_late}");
         // 结尾 v4 = 0
         assert!(out.samples[n - 1].abs() < 0.02, "tail = {}", out.samples[n - 1]);
     }
@@ -961,24 +985,28 @@ Envelope=0,5,35,0,100,100,0
 
     #[test]
     fn envelope_uses_tail_points() {
+        // 1000 样本 @48k = 20.8ms。p1=0ms/v1=100，p2=0ms/v2=100，
+        // p3=10ms 前开始淡出（v3=100），p4=0（终点）收到 v4=0。
         let mut buf = vec![1.0f32; 1_000];
         let env = crate::ust::Envelope {
             p1: 0.0,
             p2: 0.0,
-            p3: 0.0,
+            p3: 10.0,
             v1: 100.0,
             v2: 100.0,
             v3: 100.0,
-            v4: 100.0,
+            v4: 0.0,
             percentage: true,
             p4: Some(0.0),
-            p5: Some(100.0),
-            v5: Some(0.0),
+            p5: None,
+            v5: None,
         };
-        apply_envelope(&mut buf, &env);
-        assert!(buf[0] > 0.9, "起始应保持音量: {}", buf[0]);
+        apply_envelope(&mut buf, &env, 48_000);
+        assert!(buf[0] > 0.99, "起始应保持音量: {}", buf[0]);
         assert!(buf[999].abs() < 0.05, "尾部应收到 0: {}", buf[999]);
-        assert!(buf[500] < 0.6, "中段应已衰减: {}", buf[500]);
+        // 淡出段从 x3（距终点 10ms）开始，到终点 x4 收到 v4=0
+        assert!(buf[750] < 0.7, "淡出段应已衰减: {}", buf[750]);
+        assert!(buf[200] > 0.99, "淡出前应保持音量: {}", buf[200]);
     }
 
     #[test]

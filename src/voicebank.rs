@@ -117,7 +117,10 @@ impl Voicebank {
     /// 按优先级列出候选别名（供 UI 展示"为什么选这个"）。
     pub fn candidates(&self, prev_lyric: Option<&str>, lyric: &str) -> Vec<String> {
         let raw = normalize_alias(lyric);
-        let raw = raw.as_str();
+        // presamp [REPLACE]：整词精确替换（罗马音 → 假名）。这张表一直被读进
+        // `replacements` 却从未参与候选生成，导致 `ji`/`tu` 这类非常规拼写全灭。
+        let replaced = apply_replacements(&raw, &self.replacements);
+        let raw = replaced.as_ref();
         let lyric = reading_of(raw);
         let mut out = Vec::new();
         if lyric != raw {
@@ -204,17 +207,6 @@ fn load_character(path: &Path) -> CharacterInfo {
 /// 取歌词的"读音"：
 /// * `漢字(かんじ)` / `漢字[かんじ]` / `漢字（かんじ）` / `漢字［かんじ］` → 括号内容
 /// * 没有注音时返回原歌词
-/// 应用音源自带的 presamp 替换表。
-pub fn apply_replacements<'a>(lyric: &'a str, replacements: &[(String, String)]) -> std::borrow::Cow<'a, str> {
-    let mut out = lyric.to_string();
-    for (from, to) in replacements {
-        if out.to_lowercase().contains(from.as_str()) {
-            out = out.to_lowercase().replace(from.as_str(), to);
-        }
-    }
-    std::borrow::Cow::Owned(out)
-}
-
 pub fn reading_of(lyric: &str) -> &str {
     let s = lyric.trim();
     for (open, close) in [('(', ')'), ('[', ']'), ('（', '）'), ('［', '］')] {
@@ -230,6 +222,21 @@ pub fn reading_of(lyric: &str) -> &str {
     s
 }
 
+/// 应用音源自带的 presamp `[REPLACE]` 替换表（罗马音 → 假名，如 `ji,じ`）。
+///
+/// 整词精确匹配：表里的键是完整音节（`ra`、`ji`），不是子串。
+/// 之前按子串替换并且每轮都 `to_lowercase()` 整个字符串，既会把已经换进去的
+/// 假名/大小写弄坏，也会让 `ra` 误伤 `kura`、`a` 误伤所有带 a 的音节。
+pub fn apply_replacements<'a>(lyric: &'a str, replacements: &[(String, String)]) -> std::borrow::Cow<'a, str> {
+    let key = lyric.trim();
+    for (from, to) in replacements {
+        if key.eq_ignore_ascii_case(from) {
+            return std::borrow::Cow::Owned(to.clone());
+        }
+    }
+    std::borrow::Cow::Borrowed(lyric)
+}
+
 /// 罗马音 → 平假名（覆盖五十音、浊音、拗音；长音按 `-` 处理）。
 const ROMAJI_KANA: &[(&str, &str)] = &[
     ("kya","きゃ"),("kyu","きゅ"),("kyo","きょ"),("gya","ぎゃ"),("gyu","ぎゅ"),("gyo","ぎょ"),
@@ -240,6 +247,8 @@ const ROMAJI_KANA: &[(&str, &str)] = &[
     ("bya","びゃ"),("byu","びゅ"),("byo","びょ"),("pya","ぴゃ"),("pyu","ぴゅ"),("pyo","ぴょ"),
     ("mya","みゃ"),("myu","みゅ"),("myo","みょ"),("rya","りゃ"),("ryu","りゅ"),("ryo","りょ"),
     ("shi","し"),("chi","ち"),("tsu","つ"),("thi","てぃ"),("dhi","でぃ"),
+    // ヘボン式の「ji」が抜けていて、presamp.ini の無い音源で「じ」が引けなかった
+    ("ji","じ"),
     ("ka","か"),("ki","き"),("ku","く"),("ke","け"),("ko","こ"),
     ("ga","が"),("gi","ぎ"),("gu","ぐ"),("ge","げ"),("go","ご"),
     ("sa","さ"),("su","す"),("se","せ"),("so","そ"),
@@ -361,10 +370,12 @@ fn reading_forms(reading: &str) -> Vec<String> {
 
 /// 读 `presamp.ini` 的 `[REPLACE]` 段（`ra,ら` 形式）。
 fn load_presamp_replace(dir: &std::path::Path) -> Option<Vec<(String, String)>> {
-    let text = std::fs::read_to_string(dir.join("presamp.ini")).ok()?;
+    // 日文音源的 presamp.ini 通常是 Shift-JIS，必须和 oto.ini/ust 一样走解码器
+    let bytes = std::fs::read(dir.join("presamp.ini")).ok()?;
+    let decoded = crate::text::decode(&bytes);
     let mut out = Vec::new();
     let mut in_section = false;
-    for line in text.lines() {
+    for line in decoded.text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
             in_section = line.eq_ignore_ascii_case("[REPLACE]");
@@ -548,6 +559,52 @@ mod tests {
         let replaced = apply_replacements("ra", &vb.replacements);
         assert_eq!(replaced, "ら");
         assert_eq!(vb.resolve(None, "ra").as_deref(), Some("ら"));
+    }
+
+    #[test]
+    fn presamp_replace_fills_missing_romaji() {
+        // `zi` 不在内置 ROMAJI_KANA 表里，只能靠 presamp [REPLACE] 补
+        let dir = std::env::temp_dir().join("nanofish-vb-presamp-zi");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oto.ini"), "a.wav=ずぃ,0,0,0,0,0\n").unwrap();
+        std::fs::write(dir.join("presamp.ini"), "[REPLACE]\nzi,ずぃ\n").unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.resolve(None, "zi").as_deref(), Some("ずぃ"));
+        // 没有 presamp.ini 时这个写法确实查不到，说明是 REPLACE 起的作用
+        let dir2 = std::env::temp_dir().join("nanofish-vb-presamp-zi-none");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("oto.ini"), "a.wav=ずぃ,0,0,0,0,0\n").unwrap();
+        let vb2 = Voicebank::open(&dir2).unwrap();
+        assert_eq!(vb2.resolve(None, "zi"), None);
+    }
+
+    #[test]
+    fn presamp_replace_is_whole_word_case_insensitive() {
+        let reps = vec![("ra".to_string(), "ら".to_string())];
+        // 整词命中，大小写不敏感
+        assert_eq!(apply_replacements("RA", &reps), "ら");
+        // 不能当子串替换，`kura` 不该被改成 `kuら`
+        assert_eq!(apply_replacements("kura", &reps), "kura");
+        // 没有替换时借用原串
+        assert!(matches!(apply_replacements("ka", &reps), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn presamp_ini_read_as_shift_jis() {
+        // 日文音源的 presamp.ini 常是 Shift-JIS：`じ` = 82 B6
+        let dir = std::env::temp_dir().join("nanofish-vb-presamp-sjis");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut oto = b"a.wav=".to_vec();
+        oto.extend_from_slice(&[0x82, 0xB6]);
+        oto.extend_from_slice(b",0,0,0,0,0\n");
+        std::fs::write(dir.join("oto.ini"), oto).unwrap();
+        let mut presamp = b"[REPLACE]\nzi,".to_vec();
+        presamp.extend_from_slice(&[0x82, 0xB6]);
+        presamp.push(b'\n');
+        std::fs::write(dir.join("presamp.ini"), presamp).unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.replacements, vec![("zi".to_string(), "じ".to_string())]);
+        assert_eq!(vb.resolve(None, "zi").as_deref(), Some("じ"));
     }
 
     #[test]

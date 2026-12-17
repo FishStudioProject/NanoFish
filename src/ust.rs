@@ -588,13 +588,15 @@ fn parse_envelope(value: &str) -> Envelope {
 
     let get = |i: usize, default: f32| nums.get(i).copied().flatten().unwrap_or(default);
 
-    // 扩展段（11 项）：p4 在 `%` 之后，即下标 8，p5=9，v5=10。
-    let extended = nums.len() >= 11;
-    let (p4, p5, v5) = if extended {
-        (nums.get(8).copied().flatten(), nums.get(9).copied().flatten(), nums.get(10).copied().flatten())
-    } else {
-        (None, None, None)
-    };
+    // 扩展段：p4 在 `%` 之后（下标 8），p5=9，v5=10。
+    // UTAU 有 4 种写法：7 项（p1,p2,p3,v1,v2,v3,v4）、
+    // 9 项（+%,p4）、10 项（+%,p4,p5）、11 项（+%,p4,p5,v5）。
+    // 只认 11 项会把 9/10 项的 p4/p5 丢掉，长音符的释放段就消失了。
+    let (p4, p5, v5) = (
+        nums.get(8).copied().flatten(),
+        nums.get(9).copied().flatten(),
+        nums.get(10).copied().flatten(),
+    );
 
     Envelope {
         p1: get(0, 0.0),
@@ -702,9 +704,9 @@ pub fn write_ust(notes: &[UstNoteOut<'_>], tempo: f32, project_name: &str) -> St
             if line.is_empty() {
                 continue;
             }
-            // 这些字段由写出行生成，避免重复
+            // 这些字段由写出行生成，避免重复；Tempo（曲中变速）要保留
             let key = line.split('=').next().unwrap_or("").trim();
-            if matches!(key, "Length" | "Delta" | "Duration" | "Lyric" | "NoteNum" | "Tempo") {
+            if matches!(key, "Length" | "Delta" | "Duration" | "Lyric" | "NoteNum") {
                 continue;
             }
             out.push_str(line);
@@ -871,6 +873,59 @@ NoteNum=62
         assert!(back.notes[2].vibrato.is_some());
         // 休止符
         assert!(back.notes[1].is_rest());
+    }
+
+    #[test]
+    fn tempo_changes_survive_roundtrip() {
+        // 曲中变速（音符级 Tempo）必须原样写回，否则存一次盘速度变化就没了
+        let src = "\
+[#SETTING]
+Tempo=120
+[#0000]
+Length=480
+Lyric=a
+NoteNum=60
+[#0001]
+Length=480
+Lyric=a
+NoteNum=60
+Tempo=240
+";
+        let p = UstProject::parse(src).unwrap();
+        assert_eq!(p.notes[1].tempo, Some(240.0));
+        let extras: Vec<String> = p.notes.iter().map(|n| n.raw_lines.join("\n")).collect();
+        let outs: Vec<UstNoteOut> = p
+            .notes
+            .iter()
+            .zip(extras.iter())
+            .map(|(n, e)| UstNoteOut {
+                start_tick: n.start_tick,
+                length_ticks: n.length_ticks,
+                note_num: n.note_num,
+                lyric: &n.lyric,
+                extras: e,
+            })
+            .collect();
+        let text = write_ust(&outs, p.settings.tempo, "");
+        let back = UstProject::parse(&text).unwrap();
+        assert_eq!(back.notes[1].tempo, Some(240.0), "曲中变速丢失");
+    }
+
+    #[test]
+    fn envelope_keeps_p4_and_p5_without_v5() {
+        // 9 项写法 p1,p2,p3,v1,v2,v3,v4,%,p4 和 10 项写法都必须保留 p4/p5
+        let src = "\
+[#0000]
+Length=480
+Lyric=a
+NoteNum=60
+Envelope=0,5,35,0,100,100,0,%,0,10
+";
+        let p = UstProject::parse(src).unwrap();
+        let env = p.notes[0].envelope.as_ref().unwrap();
+        assert_eq!(env.p4, Some(0.0));
+        assert_eq!(env.p5, Some(10.0));
+        assert_eq!(env.v5, None);
     }
 
     #[test]

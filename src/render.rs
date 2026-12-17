@@ -188,6 +188,10 @@ where
                     }
                 }
             }
+            // 休止符打断连音链：UTAU/OpenUtau 里休止符算「邻接音符」，但歌词 `R`
+            // 没有尾元音，VCV 音素器会退回 `- か` 这类开头别名。这里不清空的话，
+            // 休止之后的第一个音符会错误沿用休止前的元音（`あ か`）。
+            prev_lyric = None;
             continue;
         }
 
@@ -440,7 +444,9 @@ fn expand_cvvc(
     let mut prev_lyric: Option<String> = None;
     for note in &project.notes {
         if note.is_rest() {
+            // 休止符同样打断 CVVC 的 VC 段：休止后的音符不该带前一个元音的 VC
             out.push(note.clone());
+            prev_lyric = None;
             continue;
         }
         let lyric = note.lyric.trim();
@@ -955,6 +961,50 @@ Envelope=0,5,35,0,100,100,0
         assert_eq!(out.samples.len(), 24_000);
         let peak = out.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.05, "休止处没有呼吸音: peak={peak}");
+    }
+
+    #[test]
+    fn rest_breaks_vcv_chain() {
+        // か → R → か：休止符应打断连音链，第二个 か 用开头别名 `- か`
+        let ust = "\
+[#SETTING]
+Tempo=120
+[#0000]
+Length=480
+Lyric=か
+NoteNum=60
+[#0001]
+Length=480
+Lyric=R
+NoteNum=60
+[#0002]
+Length=480
+Lyric=か
+NoteNum=60
+";
+        let dir = std::env::temp_dir().join("nanofish-render-rest-chain");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "a.wav=- か,0,0,0,0,0\nb.wav=あ か,0,0,0,0,0\n",
+        )
+        .unwrap();
+        let vb = crate::voicebank::Voicebank::open(&dir).unwrap();
+        let bank = OtoBank::load(dir.join("oto.ini")).unwrap();
+        let project = UstProject::parse(ust).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = render_with_voicebank(&project, &bank, &vb, &RenderOptions::default(), |name| {
+            seen.borrow_mut().push(name.to_string());
+            Some(tone(220.0, 48_000, 0.1))
+        });
+        assert_eq!(out.rendered_notes, 2);
+        // 两个 か 都用开头别名 a.wav（同一采样只加载一次，b.wav 不该出现）
+        assert_eq!(
+            *seen.borrow(),
+            vec!["a.wav".to_string()],
+            "休止符后的音符应回到开头别名"
+        );
     }
 
     #[test]

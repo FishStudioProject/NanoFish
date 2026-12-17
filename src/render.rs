@@ -328,19 +328,23 @@ where
             }
         }
 
-        // 颤音：按 VBR 参数对已渲染音频做调制重采样
+        // 颤音：VBR 的 length / in / out 都是百分比，只有 period 是毫秒
         if let Some(v) = &note.vibrato {
-            if v.depth > 0.0 && v.period > 0.0 {
+            if v.depth > 0.0 && v.period > 0.0 && v.length > 0.0 {
                 let modulation = note
                     .modulation
                     .map(|m| (m as f32 / 100.0).clamp(0.0, 2.0))
                     .unwrap_or(1.0);
+                let depth = v.depth * modulation;
                 let params = crate::dsp::VibratoParams {
-                    rate_hz: 1000.0 / v.period,
-                    depth_cents: v.depth * modulation,
-                    fade_in_ms: v.fade_in.max(1.0),
-                    fade_out_ms: v.fade_out.max(1.0),
+                    period_ms: v.period,
+                    depth_cents: depth,
+                    length_pct: v.length,
+                    fade_in_pct: v.fade_in,
+                    fade_out_pct: v.fade_out,
                     phase: v.shift / 100.0,
+                    // UTAU: 漂移是深度的百分比（drift 100 = 整体上移一个 depth）
+                    drift_cents: depth * v.drift / 100.0,
                 };
                 rendered = crate::dsp::apply_vibrato(&rendered, sr, &params);
             }

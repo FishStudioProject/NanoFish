@@ -599,42 +599,73 @@ pub fn estimate_f0(input: &[f32], sr: u32) -> Option<f32> {
     estimate_f0_in(&input[..n], sr, min_lag, max_lag)
 }
 
-/// 颤音参数（由 UST `VBR` 映射而来）。
+/// 颤音参数（由 UST `VBR=length,period,depth,in,out,shift,drift` 映射而来）。
+///
+/// 单位按 UTAU 约定：`length` 是音符长度的百分比（从末尾往前算），
+/// `in`/`out` 是「颤音长度」的百分比，`period` 是毫秒，`depth` 是音分。
 #[derive(Debug, Clone, Copy)]
 pub struct VibratoParams {
-    /// 颤动频率（Hz），由 `1000 / period_ms` 得到。
-    pub rate_hz: f32,
-    /// 深度（音分）。
+    /// 颤动周期（毫秒）
+    pub period_ms: f32,
+    /// 深度（音分）
     pub depth_cents: f32,
-    pub fade_in_ms: f32,
-    pub fade_out_ms: f32,
-    /// 起始相位（0..1）。
+    /// 颤音占音符长度的百分比（0~100），从音符末尾往前算
+    pub length_pct: f32,
+    /// 淡入占颤音长度的百分比（0~100）
+    pub fade_in_pct: f32,
+    /// 淡出占颤音长度的百分比（0~100）
+    pub fade_out_pct: f32,
+    /// 起始相位（0..1）
     pub phase: f32,
+    /// 整体上下漂移（音分，由 `depth * drift / 100` 换算）
+    pub drift_cents: f32,
 }
 
 /// 对已渲染的音频施加颤音：按调制后的速率重采样，输出长度不变。
+///
+/// 时间轴按 UTAU 语义归一化到音符长度：
+/// * 颤音只占末尾 `length`% 的音符长度（`length = 0` 即无颤音）；
+/// * 淡入/淡出按「颤音长度」的百分比计算；
+/// * 相位 `phase` 是周期长度的百分比。
 pub fn apply_vibrato(input: &[f32], sr: u32, p: &VibratoParams) -> Vec<f32> {
     let n = input.len();
-    if n == 0 || p.depth_cents <= 0.0 || p.rate_hz <= 0.0 {
+    if n == 0 || p.depth_cents <= 0.0 || p.period_ms <= 0.0 {
         return input.to_vec();
     }
     let sr = sr.max(8_000) as f64;
-    let fade_in = (p.fade_in_ms.max(1.0) as f64 / 1000.0 * sr).max(1.0);
-    let fade_out = (p.fade_out_ms.max(1.0) as f64 / 1000.0 * sr).max(1.0);
+    let n_f = n as f64;
+    let dur_ms = (n_f / sr * 1000.0).max(1e-6);
+    let length = (p.length_pct.clamp(0.0, 100.0) / 100.0) as f64;
+    if length <= 0.0 {
+        return input.to_vec();
+    }
+    let n_start = 1.0 - length;
+    let n_in = length * (p.fade_in_pct.clamp(0.0, 100.0) / 100.0) as f64;
+    let n_out = length * (p.fade_out_pct.clamp(0.0, 100.0) / 100.0) as f64;
+    let n_in_pos = n_start + n_in;
+    let n_out_pos = 1.0 - n_out;
+    let n_period = (p.period_ms as f64 / dur_ms).max(1e-9);
+    let shift = p.phase as f64;
 
     let mut out = Vec::with_capacity(n);
-    let mut phase = (p.phase.fract() as f64) * std::f64::consts::TAU;
-    let step = std::f64::consts::TAU * p.rate_hz as f64 / sr;
     let mut pos = 0.0f64;
-
     for i in 0..n {
-        let t = i as f64;
-        let env = (t / fade_in).min(1.0) * (((n as f64 - t) / fade_out).min(1.0));
-        let cents = p.depth_cents as f64 * env * phase.sin();
+        let n_pos = i as f64 / n_f;
+        let mut cents = 0.0f64;
+        if n_pos >= n_start {
+            let t = (n_pos - n_start) / n_period + shift;
+            let mut y = (std::f64::consts::TAU * t).sin() * p.depth_cents as f64
+                + p.drift_cents as f64;
+            if n_in > 0.0 && n_pos < n_in_pos {
+                y *= (n_pos - n_start) / n_in;
+            } else if n_out > 0.0 && n_pos > n_out_pos {
+                y *= (1.0 - n_pos) / n_out;
+            }
+            cents = y;
+        }
         let rate = 2f64.powf(cents / 1200.0);
         out.push(sample_at(input, pos.min((n - 1) as f64)));
         pos += rate;
-        phase += step;
     }
     out
 }
@@ -772,11 +803,13 @@ mod tests {
         let sr = 48_000;
         let input = sine(220.0, sr, 0.5);
         let params = VibratoParams {
-            rate_hz: 5.0,
+            period_ms: 200.0,
             depth_cents: 80.0,
-            fade_in_ms: 50.0,
-            fade_out_ms: 50.0,
+            length_pct: 100.0,
+            fade_in_pct: 25.0,
+            fade_out_pct: 25.0,
             phase: 0.0,
+            drift_cents: 0.0,
         };
         let out = apply_vibrato(&input, sr, &params);
         assert_eq!(out.len(), input.len());
@@ -786,12 +819,100 @@ mod tests {
     }
 
     #[test]
+    fn vibrato_length_limits_vibrato_to_tail() {
+        // length=50% → 前半段完全不变，后半段才颤
+        let sr = 48_000;
+        let input = sine(220.0, sr, 0.5);
+        let params = VibratoParams {
+            period_ms: 200.0,
+            depth_cents: 80.0,
+            length_pct: 50.0,
+            fade_in_pct: 0.0,
+            fade_out_pct: 0.0,
+            phase: 0.0,
+            drift_cents: 0.0,
+        };
+        let out = apply_vibrato(&input, sr, &params);
+        let half = input.len() / 2;
+        let head_diff: f32 = out[..half - 10]
+            .iter()
+            .zip(input[..half - 10].iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        let tail_diff: f32 = out[half + 100..]
+            .iter()
+            .zip(input[half + 100..].iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(head_diff < 1e-3, "length=50 时前半段不该颤: {head_diff}");
+        assert!(tail_diff > 1.0, "后半段应颤动: {tail_diff}");
+    }
+
+    #[test]
+    fn vibrato_in_out_are_percent_of_vibrato_length() {
+        // in=100% 时颤音段开头振幅为 0（渐变到满），in=0 时开头就满幅
+        let sr = 48_000;
+        let input = sine(220.0, sr, 0.4);
+        let base = VibratoParams {
+            period_ms: 200.0,
+            depth_cents: 120.0,
+            length_pct: 50.0,
+            fade_in_pct: 0.0,
+            fade_out_pct: 0.0,
+            phase: 0.0,
+            drift_cents: 0.0,
+        };
+        let hard = apply_vibrato(&input, sr, &base);
+        let soft = apply_vibrato(
+            &input,
+            sr,
+            &VibratoParams { fade_in_pct: 100.0, ..base },
+        );
+        let start = input.len() / 2 + 2;
+        let window = 200;
+        let hard_diff: f32 = hard[start..start + window]
+            .iter()
+            .zip(input[start..start + window].iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        let soft_diff: f32 = soft[start..start + window]
+            .iter()
+            .zip(input[start..start + window].iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(hard_diff > soft_diff * 2.0, "in=100% 应在颤音起点渐入: hard={hard_diff} soft={soft_diff}");
+    }
+
+    #[test]
+    fn vibrato_length_zero_is_identity() {
+        let input = sine(220.0, 48_000, 0.2);
+        let params = VibratoParams {
+            period_ms: 200.0,
+            depth_cents: 80.0,
+            length_pct: 0.0,
+            fade_in_pct: 50.0,
+            fade_out_pct: 50.0,
+            phase: 0.0,
+            drift_cents: 0.0,
+        };
+        assert_eq!(apply_vibrato(&input, 48_000, &params), input);
+    }
+
+    #[test]
     fn vibrato_zero_depth_is_identity() {
         let input = sine(220.0, 48_000, 0.2);
         let out = apply_vibrato(
             &input,
             48_000,
-            &VibratoParams { rate_hz: 5.0, depth_cents: 0.0, fade_in_ms: 0.0, fade_out_ms: 0.0, phase: 0.0 },
+            &VibratoParams {
+                period_ms: 200.0,
+                depth_cents: 0.0,
+                length_pct: 100.0,
+                fade_in_pct: 0.0,
+                fade_out_pct: 0.0,
+                phase: 0.0,
+                drift_cents: 0.0,
+            },
         );
         assert_eq!(out, input);
     }

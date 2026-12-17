@@ -429,7 +429,14 @@ fn finish_render(
         }
     );
     if let Ok(mut guard) = LAST_WARNINGS.lock() {
-        *guard = std::ffi::CString::new(summary).ok();
+        // 保留最近若干条而不是直接替换：宿主可能在 await 之后才读上一次渲染的
+        // 警告（`LastRenderWarnings`），期间若又触发渲染，旧指针会悬垂。
+        if let Ok(cstr) = std::ffi::CString::new(summary) {
+            guard.push_back(cstr);
+            while guard.len() > WARNINGS_KEEP {
+                guard.pop_front();
+            }
+        }
     }
 
     let mut samples = result.samples;
@@ -544,15 +551,24 @@ pub unsafe extern "C" fn nanofish_voicebank_free(vb: *mut crate::voicebank::Voic
     }
 }
 
-/// 最近一次渲染的警告（宿主可读来展示）。
-static LAST_WARNINGS: std::sync::Mutex<Option<std::ffi::CString>> = std::sync::Mutex::new(None);
+/// 最近几次渲染的警告（宿主可读来展示）。
+///
+/// 用环形队列而不是单个 `CString`：宿主拿到指针后可能在下一轮渲染之后才读，
+/// 只留一条会让旧指针悬垂。
+static LAST_WARNINGS: std::sync::Mutex<std::collections::VecDeque<std::ffi::CString>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
 
-/// 返回最近一次渲染的警告文本（UTF-8，空字符串表示没有警告）。指针归引擎所有。
+/// 环形队列保留的条数。
+const WARNINGS_KEEP: usize = 8;
+
+/// 返回最近一次渲染的警告文本（UTF-8，空字符串表示没有警告）。
+///
+/// 指针归引擎所有，在后续 `WARNINGS_KEEP` 次渲染内保持有效。
 #[no_mangle]
 pub extern "C" fn nanofish_last_warnings() -> *const std::ffi::c_char {
     match LAST_WARNINGS.lock() {
         Ok(guard) => guard
-            .as_ref()
+            .back()
             .map(|s| s.as_ptr())
             .unwrap_or(std::ptr::null()),
         Err(_) => std::ptr::null(),
@@ -1114,6 +1130,29 @@ mod tests {
         let text = std::fs::read_to_string("/tmp/nanofish-empty.ust").unwrap();
         assert!(text.contains("[#SETTING]"));
         assert!(text.contains("[#TRACKEND]"));
+    }
+
+    #[test]
+    fn warnings_ring_keeps_previous_entries_alive() {
+        // 连续写入多于 KEEP 条，队列长度被限制，最新一条仍可取到
+        {
+            let mut guard = LAST_WARNINGS.lock().unwrap();
+            guard.clear();
+        }
+        for i in 0..(WARNINGS_KEEP + 3) {
+            if let Ok(mut guard) = LAST_WARNINGS.lock() {
+                guard.push_back(std::ffi::CString::new(format!("w{i}")).unwrap());
+                while guard.len() > WARNINGS_KEEP {
+                    guard.pop_front();
+                }
+            }
+        }
+        let guard = LAST_WARNINGS.lock().unwrap();
+        assert_eq!(guard.len(), WARNINGS_KEEP);
+        let last = guard.back().unwrap().to_str().unwrap().to_string();
+        assert_eq!(last, format!("w{}", WARNINGS_KEEP + 2));
+        let first = guard.front().unwrap().to_str().unwrap().to_string();
+        assert_eq!(first, "w3");
     }
 
     #[test]

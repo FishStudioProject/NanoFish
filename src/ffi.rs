@@ -21,6 +21,8 @@ pub const NF_ERR_INVALID_ARGUMENT: i32 = 1;
 pub const NF_ERR_NULL_POINTER: i32 = 2;
 /// 文件读取或解析失败。
 pub const NF_ERR_IO: i32 = 3;
+/// 引擎内部状态不可用（如全局锁中毒）。
+pub const NF_ERR_INTERNAL: i32 = 4;
 
 /// 跨语言音频缓冲区（POD，字段顺序冻结，改动需同步 C# 结构体）。
 #[repr(C)]
@@ -263,6 +265,14 @@ pub unsafe extern "C" fn nanofish_render_ust(
         set_last_error("nanofish_render_ust: null pointer");
         return NF_ERR_NULL_POINTER;
     }
+    if !(audio::MIN_SAMPLE_RATE..=audio::MAX_SAMPLE_RATE).contains(&sample_rate) {
+        set_last_error(&format!(
+            "nanofish_render_ust: sample_rate {sample_rate} 超出范围 {}..={}",
+            audio::MIN_SAMPLE_RATE,
+            audio::MAX_SAMPLE_RATE
+        ));
+        return NF_ERR_INVALID_ARGUMENT;
+    }
     let ust_path = CStr::from_ptr(ust_path).to_string_lossy().into_owned();
     let oto_path = CStr::from_ptr(oto_path).to_string_lossy().into_owned();
     let voice_dir = CStr::from_ptr(voice_dir).to_string_lossy().into_owned();
@@ -327,6 +337,14 @@ pub unsafe extern "C" fn nanofish_render_notes(
         set_last_error("nanofish_render_notes: null notes with non-zero count");
         return NF_ERR_NULL_POINTER;
     }
+    if !(audio::MIN_SAMPLE_RATE..=audio::MAX_SAMPLE_RATE).contains(&sample_rate) {
+        set_last_error(&format!(
+            "nanofish_render_notes: sample_rate {sample_rate} 超出范围 {}..={}",
+            audio::MIN_SAMPLE_RATE,
+            audio::MAX_SAMPLE_RATE
+        ));
+        return NF_ERR_INVALID_ARGUMENT;
+    }
     let oto_path = CStr::from_ptr(oto_path).to_string_lossy().into_owned();
     let voice_dir = CStr::from_ptr(voice_dir).to_string_lossy().into_owned();
 
@@ -382,16 +400,14 @@ unsafe fn decode_project(
     let mut texts: Vec<String> = Vec::with_capacity(count);
     let mut geometry: Vec<(u64, u64, i32)> = Vec::with_capacity(count);
     for n in note_slice {
-        let lyric = CStr::from_ptr(n.lyric.as_ptr() as *const c_char)
-            .to_string_lossy()
-            .into_owned();
+        let lyric = lyric_from_fixed(&n.lyric);
         let off = n.extras_off as usize;
         let len = n.extras_len as usize;
         let text = blob
             .get(off..off.saturating_add(len))
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
-        let is_rest = n.flags & 1 == 1;
+        let is_rest = note_is_rest(n, &lyric);
         lyrics.push(if is_rest { "R".to_string() } else { lyric });
         texts.push(text);
         geometry.push((n.start_tick as u64, n.length_ticks as u64, n.note_num));
@@ -410,6 +426,18 @@ unsafe fn decode_project(
         .collect();
     let text = crate::ust::write_ust(&out, tempo, "");
     crate::ust::UstProject::parse(&text).map_err(|e| e.to_string())
+}
+
+
+/// 从定长 `[u8; 64]` 里取歌词：截到第一个 NUL（或整个 64 字节），绝不越界。
+fn lyric_from_fixed(bytes: &[u8; 64]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// 宿主传入的音符是否休止：`flags` bit0 或歌词为 `R`/`r`（空歌词也算休止）。
+fn note_is_rest(n: &NfNote, lyric: &str) -> bool {
+    n.flags & 1 == 1 || lyric.trim().is_empty() || lyric.trim().eq_ignore_ascii_case("r")
 }
 
 /// 把渲染结果转成 C 缓冲区并记录诊断摘要。
@@ -440,11 +468,13 @@ fn finish_render(
     }
 
     let mut samples = result.samples;
+    // 入口已校验过范围；这里再夹一次，保证回写的采样率与内部实际使用的一致
+    let reported_sr = sample_rate.clamp(audio::MIN_SAMPLE_RATE, audio::MAX_SAMPLE_RATE);
     let buffer = NfAudioBuffer {
         data: samples.as_mut_ptr(),
         len: samples.len(),
         capacity: samples.capacity(),
-        sample_rate,
+        sample_rate: reported_sr,
     };
     std::mem::forget(samples);
     unsafe {
@@ -593,7 +623,10 @@ pub unsafe extern "C" fn nanofish_set_progress_callback(cb: Option<ProgressCb>) 
             *guard = cb;
             NF_OK
         }
-        Err(_) => NF_ERR_NULL_POINTER,
+        Err(_) => {
+            set_last_error("nanofish_set_progress_callback: 内部锁中毒");
+            NF_ERR_INTERNAL
+        }
     }
 }
 
@@ -621,7 +654,10 @@ pub unsafe extern "C" fn nanofish_set_breath_alias(alias: *const std::ffi::c_cha
             *guard = value;
             NF_OK
         }
-        Err(_) => NF_ERR_NULL_POINTER,
+        Err(_) => {
+            set_last_error("nanofish_set_breath_alias: 内部锁中毒");
+            NF_ERR_INTERNAL
+        }
     }
 }
 
@@ -692,10 +728,9 @@ pub unsafe extern "C" fn nanofish_save_ust(
     let mut lyric_bufs: Vec<String> = Vec::with_capacity(count);
     let mut extra_bufs: Vec<String> = Vec::with_capacity(count);
     for n in note_slice {
-        let lyric = CStr::from_ptr(n.lyric.as_ptr() as *const c_char)
-            .to_string_lossy()
-            .into_owned();
-        lyric_bufs.push(lyric);
+        let lyric = lyric_from_fixed(&n.lyric);
+        // 休止位优先看 flags，其次看歌词；统一写成 Lyric=R，与 UST 约定一致
+        lyric_bufs.push(if note_is_rest(n, &lyric) { "R".to_string() } else { lyric });
         let off = n.extras_off as usize;
         let len = n.extras_len as usize;
         let text = blob
@@ -1158,5 +1193,82 @@ mod tests {
     #[test]
     fn null_free_is_noop() {
         unsafe { nanofish_free_audio(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn render_rejects_out_of_range_sample_rate() {
+        let ust = CString::new("tests/data/handshake.ust").unwrap();
+        let oto = CString::new("tests/data/oto.ini").unwrap();
+        let dir = CString::new("tests/data").unwrap();
+        let mut buf = NfAudioBuffer::empty();
+        let rc = unsafe {
+            nanofish_render_ust(ust.as_ptr(), oto.as_ptr(), dir.as_ptr(), 1_000, &mut buf)
+        };
+        assert_eq!(rc, NF_ERR_INVALID_ARGUMENT);
+        assert!(buf.data.is_null(), "拒绝后不能写出缓冲区");
+        assert!(last_error_text().contains("sample_rate"));
+
+        let mut notes = [NfNote {
+            start_tick: 0,
+            length_ticks: 480,
+            note_num: 60,
+            flags: 0,
+            extras_off: 0,
+            extras_len: 0,
+            lyric: [0; 64],
+        }];
+        notes[0].lyric[0] = b'a';
+        let rc = unsafe {
+            nanofish_render_notes(
+                oto.as_ptr(), dir.as_ptr(), 500_000, 120.0,
+                notes.as_ptr(), 1, std::ptr::null(), 0, &mut buf,
+            )
+        };
+        assert_eq!(rc, NF_ERR_INVALID_ARGUMENT);
+        assert!(buf.data.is_null());
+    }
+
+    #[test]
+    fn save_ust_respects_flags_rest_bit_and_fixed_lyric() {
+        // flags bit0 = 休止符，即使 lyric 填了别的字也应写成 R
+        let mut notes = [NfNote {
+            start_tick: 0,
+            length_ticks: 480,
+            note_num: 60,
+            flags: 1,
+            extras_off: 0,
+            extras_len: 0,
+            lyric: [0; 64],
+        }];
+        notes[0].lyric[0] = b'a';
+        let out = CString::new("/tmp/nanofish-rest.ust").unwrap();
+        let rc = unsafe {
+            nanofish_save_ust(out.as_ptr(), 120.0, notes.as_ptr(), 1, std::ptr::null(), 0)
+        };
+        assert_eq!(rc, NF_OK);
+        let back = crate::ust::UstProject::load("/tmp/nanofish-rest.ust").expect("reload");
+        assert_eq!(back.notes[0].lyric, "R");
+        assert!(back.notes[0].is_rest());
+
+        // lyric 填满 64 字节且没有 NUL：不能越界读，截到 64 字节内
+        let mut full = [0u8; 64];
+        full[..63].fill(b'x');
+        full[63] = 0;
+        assert_eq!(lyric_from_fixed(&full).len(), 63);
+        let mut no_nul = [b'y'; 64];
+        no_nul[0] = b'y';
+        assert_eq!(lyric_from_fixed(&no_nul).len(), 64);
+    }
+
+    #[test]
+    fn kana_vowel_covers_wo_wi_we() {
+        use crate::voicebank::kana_vowel_for_test;
+        assert_eq!(kana_vowel_for_test("を").as_deref(), Some("o"));
+        assert_eq!(kana_vowel_for_test("ゐ").as_deref(), Some("u"));
+        assert_eq!(kana_vowel_for_test("ゑ").as_deref(), Some("e"));
+    }
+
+    fn last_error_text() -> String {
+        unsafe { CStr::from_ptr(nanofish_last_error()) }.to_string_lossy().into_owned()
     }
 }

@@ -1,4 +1,4 @@
-//! 多轨工程：Tempo 映射、多 Vocal 并行混音。
+//! 多轨工程：Tempo 映射、多 Vocal 顺序混音。
 
 use crate::oto::OtoBank;
 use crate::render::{self, RenderOptions, RenderOutput};
@@ -20,7 +20,7 @@ pub struct Track<'a> {
     pub expression_dir: Option<std::path::PathBuf>,
 }
 
-/// 并行渲染多条 Vocal 轨并混音。
+/// 顺序渲染多条 Vocal 轨并混音（逐轨串行，保证浮点累加顺序确定）。
 pub fn render_tracks(tracks: &[Track<'_>], opts: &RenderOptions) -> RenderOutput {
     let mut mixed: Vec<f32> = Vec::new();
     let mut out = RenderOutput::default();

@@ -10,6 +10,18 @@ ColorfulVoice 的纯 Rust 计算引擎：UST / oto.ini 解析、WSOLA 变调与�
 
 **LGPL-3.0-or-later**，见 [LICENSE](LICENSE)；LGPL-3.0 以 GPL-3.0 为基础，完整条款见 [COPYING](COPYING)。
 
+### 与宿主（ColorfulVoice）的链接方式
+
+NanoFish 以 `cdylib` 构建，**宿主通过 P/Invoke 动态加载** `libnanofish.so` / `libnanofish.dll` / `libnanofish.dylib`，
+不把引擎静态链接进宿主程序集。因此最终用户可以用自己编译的 `libnanofish` 替换该动态库来满足 LGPL-3.0 的「可替换库」要求：
+
+- 桌面：`scripts/build.sh` 把 `cargo build --release` 的产物复制到宿主输出目录；
+  也可用环境变量 `NANOFISH_LIB=/path/to/libnanofish.so` 指定任意一份引擎库。
+- Android：`src/ColorfulVoice.Android/lib/arm64-v8a/libnanofish.so` 随 APK 打包，替换该文件后重新打包即可。
+- 宿主源码与引擎源码均为公开仓库，可直接重建同 ABI 的替代库。
+
+如果下游以静态链接（把 `rlib` 编进别的二进制）方式使用，则需自行按 LGPL-3.0 提供可重链接的目标文件。
+
 ## 构建
 
 ```bash

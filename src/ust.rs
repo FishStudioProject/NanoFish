@@ -208,7 +208,7 @@ pub struct Vibrato {
 pub struct UstNote {
     /// 段标题里的序号，如 `[#0003]` → 3。
     pub index: u32,
-    /// 在整首歌里的起始 tick（96 tick = 1 拍，由 Tempo/24 决定实际时长）。
+    /// 在整首歌里的起始 tick（480 tick = 1 拍，与 `RenderOptions::ticks_per_beat` 一致）。
     pub start_tick: u64,
     pub length_ticks: u64,
     pub lyric: String,

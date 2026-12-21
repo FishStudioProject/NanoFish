@@ -444,6 +444,11 @@ fn to_hiragana_char(c: char) -> char {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn kana_vowel_for_test(text: &str) -> Option<String> {
+    kana_vowel(text)
+}
+
 fn kana_vowel(text: &str) -> Option<String> {
     let mut chars: Vec<char> = text
         .chars()
@@ -472,9 +477,9 @@ fn kana_vowel(text: &str) -> Option<String> {
 const KANA_VOWEL: &[(&str, &str)] = &[
     ("あかさたなはまやらわがざだばぱぁゃ", "a"),
     ("いきしちにひみりぎじぢびぴぃ", "i"),
-    ("うくすつぬふむゆるぐずづぶぷぅゅゔ", "u"),
-    ("えけせてねへめれげぜでべぺぇ", "e"),
-    ("おこそとのほもよろをごぞどぼぽぉょ", "o"),
+    ("うくすつぬふむゆるぐずづぶぷぅゅゔゐ", "u"),
+    ("えけせてねへめれげぜでべぺぇゑ", "e"),
+    ("おこそとのほもよろをごぞどぼぽぉょを", "o"),
     ("ん", "n"),
 ];
 

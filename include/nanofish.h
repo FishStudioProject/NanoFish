@@ -18,6 +18,8 @@ extern "C" {
 #define NF_OK                  0
 #define NF_ERR_INVALID_ARGUMENT 1
 #define NF_ERR_NULL_POINTER    2
+#define NF_ERR_IO              3
+#define NF_ERR_INTERNAL        4
 
 typedef struct NfAudioBuffer {
     float   *data;        /* 由 Rust 分配，宿主只读 */
@@ -144,6 +146,28 @@ void     nanofish_player_destroy(NfPlayer *p);
 uint64_t nanofish_player_position(const NfPlayer *p);
 uint32_t nanofish_player_queued(const NfPlayer *p);
 int32_t  nanofish_player_is_null(const NfPlayer *p);
+
+/* ---- 内存音符渲染（编辑器实时试听路径，不经过磁盘 UST）---- */
+
+/** 渲染进度回调：(已处理音符数, 总音符数)，在渲染线程里同步调用 */
+typedef void (*NfProgressCallback)(size_t done, size_t total);
+
+/**
+ * 直接渲染宿主内存里的音符数组 + extras blob。
+ * notes 指向 count 个 NfNote；extras 为 UTF-8 附加字段拼接。
+ * 成功时 out 由宿主用 nanofish_free_audio 释放。
+ */
+int32_t nanofish_render_notes(const char *oto_path, const char *voice_dir,
+                              uint32_t sample_rate, float tempo,
+                              const NfNote *notes, size_t count,
+                              const uint8_t *extras, size_t extras_len,
+                              NfAudioBuffer *out);
+
+/** 注册渲染进度回调；传 NULL 取消 */
+int32_t nanofish_set_progress_callback(NfProgressCallback cb);
+
+/** 最近一次渲染的警告文本（UTF-8，环形队列保留最近 8 条） */
+const char *nanofish_last_warnings(void);
 
 /** 返回 C 字符串字节长度，仅用于 ABI 冒烟测试 */
 size_t nanofish_echo_len(const char *s);

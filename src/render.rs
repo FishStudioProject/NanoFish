@@ -428,7 +428,6 @@ fn trim_overlaps(notes: &[crate::ust::UstNote]) -> Vec<crate::ust::UstNote> {
     out
 }
 
-/// UTAU 对这个字段的实现有多个流派，这里选择最常见的一种并保持可预测。
 /// CVVC：把音符拆成「VC 过渡 + CV 主体」两个片段。
 fn expand_cvvc(
     project: &UstProject,
@@ -495,6 +494,7 @@ fn is_kana(c: char) -> bool {
     matches!(c as u32, 0x3041..=0x309F | 0x30A1..=0x30FF)
 }
 
+/// UTAU 对这个字段的实现有多个流派，这里选择最常见的一种并保持可预测。
 fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope, sample_rate: u32) {
     if buf.is_empty() {
         return;

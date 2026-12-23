@@ -23,8 +23,11 @@ pub struct RenderOptions {
     pub sample_rate: u32,
     /// UTAU 固定 480 tick / 拍。
     pub ticks_per_beat: u32,
-    /// 音源采样的原始音高（MIDI），决定变调基准，默认 60 (C4)。
-    pub origin_note: i32,
+    /// 音源采样的原始音高（MIDI），决定变调基准。
+    ///
+    /// `None`（默认）= 从音源采样自动检测：真实音源很少恰好录在 C4 上
+    /// （例如重音テト 录在 D#4 / MIDI 63），写死 60 会让整首歌偏高约 3 个半音。
+    pub origin_note: Option<i32>,
     /// 休止处插入的呼吸音别名（如 `br` / `息`），None 表示不插。
     pub breath_alias: Option<String>,
     /// 进度回调：已处理音符数 / 总音符数。宿主用它画进度条。
@@ -39,7 +42,7 @@ impl Default for RenderOptions {
         Self {
             sample_rate: 48_000,
             ticks_per_beat: 480,
-            origin_note: 60,
+            origin_note: None,
             breath_alias: None,
             progress: None,
         }
@@ -133,6 +136,11 @@ where
     // 同一时刻只允许一个音符在唱：后一个音符的起点若早于前一个的终点，
     // 就把前一个截断（多轨尚未实现，重叠会让两段声音叠在一起变成双重唱）。
     let notes = trim_overlaps(&notes);
+
+    // 变调基准：显式给了就用，否则从音源采样检测（见 RenderOptions::origin_note）
+    let origin_note = opts
+        .origin_note
+        .unwrap_or_else(|| detect_origin_note(&notes, bank, voicebank, &mut cache, &mut load));
 
     let total_notes = notes.len();
     let mut done_notes = 0usize;
@@ -295,7 +303,7 @@ where
             .samples_between(note.start_tick, note.end_tick(), sr)
             .round()
             .max(1.0) as usize;
-        let pitch_ratio = 2f32.powf((note.note_num - opts.origin_note) as f32 / 12.0);
+        let pitch_ratio = 2f32.powf((note.note_num - origin_note) as f32 / 12.0);
         let time_ratio = target_len as f32 / segment.len() as f32;
 
         let mut rendered = dsp::psola(
@@ -657,6 +665,94 @@ pub fn render_from_dir_with_voicebank(
     })
 }
 
+/// 检测音源的录音基准音高（MIDI）。
+///
+/// 做法：沿歌曲里实际用到的别名取最多 6 个不重复波形，加载后逐帧估计基频，
+/// 把每帧折算成「最近的 MIDI 半音」投票，得票最多的半音即基准。
+/// 投票而不是取中位数：个别采样有音高漂移（重音テト `_い` 一半帧在 332Hz、
+/// 一半在 311Hz），取中位数会被单个采样带偏；投票让多数采样决定结果。
+/// 检测不到时退回 60 (C4)。
+///
+/// 为什么必须检测：UTAU 音源通常录在 C4 以外的音高上（重音テト 约 311 Hz = D#4），
+/// 若把基准写死 60，输出会整体偏高/偏低若干半音。
+fn detect_origin_note<F>(
+    notes: &[crate::ust::UstNote],
+    bank: &OtoBank,
+    voicebank: Option<&crate::voicebank::Voicebank>,
+    cache: &mut std::collections::HashMap<String, (Vec<f32>, u32)>,
+    load: &mut F,
+) -> i32
+where
+    F: FnMut(&str) -> Option<(Vec<f32>, u32)>,
+{
+    const FALLBACK: i32 = 60;
+    const MAX_SAMPLES: usize = 6;
+
+    let mut prev: Option<String> = None;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut votes: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+
+    for note in notes {
+        if note.is_rest() {
+            prev = None;
+            continue;
+        }
+        if note.extras.contains_key("_vc") {
+            // CVVC 的 VC 段只有辅音，没有可测的基频
+            continue;
+        }
+        let lyric = if note.lyric.trim() == "+" {
+            prev.clone().unwrap_or_default()
+        } else {
+            note.lyric.trim().to_string()
+        };
+        if lyric.is_empty() {
+            continue;
+        }
+        let resolved = match voicebank {
+            Some(vb) => vb.resolve(prev.as_deref(), &lyric),
+            None => Some(lyric.clone()),
+        };
+        let mut entry = resolved.as_deref().and_then(|alias| {
+            voicebank.and_then(|vb| vb.find(alias)).or_else(|| bank.find(alias))
+        });
+        let is_sokuon = lyric.starts_with('っ') || lyric.starts_with('ッ');
+        if entry.is_none() && is_sokuon {
+            entry = bank.find("cl").or_else(|| bank.find("っ"));
+        }
+        prev = Some(lyric.clone());
+
+        let Some(entry) = entry else { continue };
+        if seen.len() >= MAX_SAMPLES || !seen.insert(entry.wav.clone()) {
+            continue;
+        }
+        let sample = match cache.get(&entry.wav) {
+            Some(s) => s.clone(),
+            None => match load(&entry.wav) {
+                Some(s) => {
+                    cache.insert(entry.wav.clone(), s.clone());
+                    s
+                }
+                None => continue,
+            },
+        };
+        let (data, sample_sr) = sample;
+        for f0 in dsp::sample_f0_frames(&data, sample_sr) {
+            let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
+            if midi.is_finite() {
+                *votes.entry(midi.round() as i32).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // 得票最多的半音；票数相同时取更低的那个（宁可略低，不要偏尖）
+    votes
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map(|(note, _)| note.clamp(24, 96))
+        .unwrap_or(FALLBACK)
+}
+
 /// 便捷入口：从目录加载音源文件（`oto.ini` 里的文件名相对该目录）。
 pub fn render_from_dir(
     project: &UstProject,
@@ -705,7 +801,12 @@ NoteNum=72
     fn renders_two_notes_with_pitch_shift() {
         let project = UstProject::parse(UST).unwrap();
         let bank = OtoBank::parse(OTO);
-        let opts = RenderOptions::default();
+        // 显式指定基准 C4：这个用例验证的是「按半音变调」，
+        // 自动检测（默认）会把 220Hz 的测试音判成 A3，见下一个用例。
+        let opts = RenderOptions {
+            origin_note: Some(60),
+            ..Default::default()
+        };
 
         let out = render(&project, &bank, &opts, |_| Some(tone(220.0, 48_000, 1.0)));
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
@@ -720,6 +821,40 @@ NoteNum=72
         // 第二个音符 C5（+12 半音）：220 → 440
         let f0_second = dsp::estimate_f0(&out.samples[28_000..44_000], 48_000).expect("voiced");
         assert!((f0_second - 440.0).abs() < 25.0, "second f0 = {f0_second}");
+    }
+
+    /// 自动检测音源录音音高：真实音源很少恰好录在 C4 上。
+    ///
+    /// 回归：重音テト 采样实测约 311Hz（D#4，与 .frq 一致），而引擎把基准写死 60 (C4)，
+    /// 结果整首歌偏高约 3 个半音（「声音过尖」）。
+    #[test]
+    fn auto_detects_origin_pitch_from_sample() {
+        // 采样录在 D#4（311.13Hz），音符写 D#4 → 输出应保持 311Hz（不变调）
+        let ust = "[#0000]\nLength=480\nLyric=a\nNoteNum=63\n";
+        let project = UstProject::parse(ust).unwrap();
+        let bank = OtoBank::parse(OTO);
+
+        let out = render(&project, &bank, &RenderOptions::default(), |_| {
+            Some(tone(311.13, 48_000, 1.0))
+        });
+        assert_eq!(out.rendered_notes, 1);
+        let f0 = dsp::estimate_f0(&out.samples[8_000..20_000], 48_000).expect("voiced");
+        assert!(
+            (f0 - 311.13).abs() < 10.0,
+            "音源录在 D#4、音符也是 D#4，不应变调，实际 {f0}"
+        );
+
+        // 同样的采样唱 C4（低 3 个半音）→ 约 261.6Hz，而不是写死基准时的 220Hz
+        let ust_c4 = "[#0000]\nLength=480\nLyric=a\nNoteNum=60\n";
+        let project_c4 = UstProject::parse(ust_c4).unwrap();
+        let out_c4 = render(&project_c4, &bank, &RenderOptions::default(), |_| {
+            Some(tone(311.13, 48_000, 1.0))
+        });
+        let f0_c4 = dsp::estimate_f0(&out_c4.samples[8_000..20_000], 48_000).expect("voiced");
+        assert!(
+            (f0_c4 - 261.63).abs() < 12.0,
+            "C4 应渲染为 261.6Hz，实际 {f0_c4}"
+        );
     }
 
     /// oto.ini 的 cutoff 是「右端留白」（end blank）：正数 = 从文件末尾往前裁掉多少。

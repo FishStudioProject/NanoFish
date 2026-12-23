@@ -590,6 +590,33 @@ fn estimate_f0_in(frame: &[f32], sr: u32, min_lag: usize, max_lag: usize) -> Opt
     Some(sr as f32 / min_lag as f32)
 }
 
+/// 逐帧估计一段录音的基频（Hz），丢弃清音/静音帧。
+///
+/// 与 [`estimate_f0`] 的区别：后者只看开头 0.1 秒（单音正弦测试够用），
+/// 真实采样开头常是辅音/静音，所以要逐帧扫一遍再汇总。
+/// 用来检测音源的录音基准音高（UTAU 里对应 `frq` 的平均频率）。
+pub fn sample_f0_frames(input: &[f32], sr: u32) -> Vec<f32> {
+    let sr = sr.max(8_000);
+    let win = ((sr as f32 * 0.04) as usize).max(64);
+    let hop = ((sr as f32 * 0.02) as usize).max(1);
+    let min_lag = (sr as f32 / MAX_F0).max(2.0) as usize;
+    let max_lag = (sr as f32 / MIN_F0) as usize;
+    let mut frames: Vec<f32> = Vec::new();
+    if input.len() < win {
+        return frames;
+    }
+    let mut start = 0usize;
+    while start + win <= input.len() && frames.len() < 128 {
+        if let Some(f) = estimate_f0_in(&input[start..start + win], sr, min_lag, max_lag) {
+            if f.is_finite() && f > 0.0 {
+                frames.push(f);
+            }
+        }
+        start += hop;
+    }
+    frames
+}
+
 /// 公开的基频估计，供测试与调试使用（取整段的自相关峰值）。
 pub fn estimate_f0(input: &[f32], sr: u32) -> Option<f32> {
     let min_lag = (sr as f32 / MAX_F0).max(2.0) as usize;

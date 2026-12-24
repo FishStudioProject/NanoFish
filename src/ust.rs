@@ -102,16 +102,19 @@ impl Default for UstSettings {
     }
 }
 
-/// 音高曲线拐点形状（PBM 的 `r` / `s` / `j`，空为默认线性）。
+/// 音高曲线段形状，对应 UTAU 的 PBM 字母：
+/// `s` 直线、`r` R 型（前陡后缓）、`j` J 型（前缓后陡）、
+/// 省略（或未知字母）为「曲線」即 S 型（两端缓中间陡）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PitchShape {
-    #[default]
+    /// PBM `s`：直线
     Linear,
-    /// PBM `s`
+    /// PBM 省略：S 型（余弦缓入缓出）
+    #[default]
     S,
-    /// PBM `r`
+    /// PBM `r`：R 型（前陡后缓）
     R,
-    /// PBM `j`
+    /// PBM `j`：J 型（前缓后陡）
     J,
 }
 
@@ -123,7 +126,10 @@ pub struct PitchPoint {
 }
 
 /// UST 音高弯曲：`PBS=起点;起始音高`，随后 `PBW` 给宽度、`PBY` 给音高、
-/// `PBM` 给每点形状。单位都是 UTAU 原始单位（x 为毫秒偏移，y 为半音）。
+/// `PBM` 给每段形状。
+///
+/// 单位：x 为毫秒偏移，y 在 UST 里是 **10 音分（0.1 半音）**，
+/// 解析时换算成半音（引擎与编辑器内部都用半音）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PitchBend {
     pub start_x: f32,
@@ -142,7 +148,7 @@ impl PitchBend {
         out.push(PitchPoint {
             x: self.start_x,
             y: self.start_y,
-            shape: self.shapes.first().copied().unwrap_or_default(),
+            shape: self.shapes.first().copied().unwrap_or(PitchShape::S),
         });
         let mut x = self.start_x;
         for (i, w) in self.widths.iter().enumerate() {
@@ -150,7 +156,7 @@ impl PitchBend {
             out.push(PitchPoint {
                 x,
                 y: self.pitches.get(i).copied().unwrap_or(0.0),
-                shape: self.shapes.get(i + 1).copied().unwrap_or_default(),
+                shape: self.shapes.get(i + 1).copied().unwrap_or(PitchShape::S),
             });
         }
         out
@@ -630,6 +636,9 @@ fn parse_vibrato(value: &str) -> Vibrato {
     }
 }
 
+/// UST 的 PBS/PBY 音高单位是 10 音分，1 半音 = 10 个这样的单位。
+const TENTHS_PER_SEMITONE: f32 = 10.0;
+
 fn parse_pitch_bend(pbs: &str, pbw: &str, pby: &str, pbm: &str) -> PitchBend {
     let mut bend = PitchBend::default();
 
@@ -640,7 +649,8 @@ fn parse_pitch_bend(pbs: &str, pbw: &str, pby: &str, pbm: &str) -> PitchBend {
             pbs.split(',').collect()
         };
         bend.start_x = parts.first().and_then(|p| parse_f32(p)).unwrap_or(0.0);
-        bend.start_y = parts.get(1).and_then(|p| parse_f32(p)).unwrap_or(0.0);
+        // UST 的 y 是 10 音分（0.1 半音），引擎与编辑器内部用半音。
+        bend.start_y = parts.get(1).and_then(|p| parse_f32(p)).unwrap_or(0.0) / TENTHS_PER_SEMITONE;
     }
 
     bend.widths = pbw
@@ -651,20 +661,21 @@ fn parse_pitch_bend(pbs: &str, pbw: &str, pby: &str, pbm: &str) -> PitchBend {
     bend.pitches = pby
         .split(',')
         .filter(|p| !p.trim().is_empty())
-        .map(|p| parse_f32(p).unwrap_or(0.0))
+        .map(|p| parse_f32(p).unwrap_or(0.0) / TENTHS_PER_SEMITONE)
         .collect();
     // PBW / PBY 长度不一致时补齐，保证 points() 不越界。
     while bend.pitches.len() < bend.widths.len() {
         bend.pitches.push(0.0);
     }
 
+    // PBM 字母含义：s=直线、r=R 型、j=J 型，省略/未知 = S 型（UTAU 的「曲線」）。
     bend.shapes = pbm
         .split(',')
         .map(|p| match p.trim().to_ascii_lowercase().as_str() {
-            "s" => PitchShape::S,
+            "s" => PitchShape::Linear,
             "r" => PitchShape::R,
             "j" => PitchShape::J,
-            _ => PitchShape::Linear,
+            _ => PitchShape::S,
         })
         .collect();
 
@@ -783,17 +794,16 @@ VBR=0,180,25,0,100,0,0
 
         let pitch = note.pitch.as_ref().expect("pitch");
         assert_eq!(pitch.start_x, -40.0);
-        assert_eq!(pitch.start_y, 0.5);
+        assert_eq!(pitch.start_y, 0.05);   // UST 的 0.5 = 5 音分
         assert_eq!(pitch.widths, vec![60.0, 90.0]);
         let points = pitch.points();
         assert_eq!(points.len(), 3);
         assert_eq!(points[1].x, 20.0);
-        assert_eq!(points[1].y, 0.5);
+        assert_eq!(points[1].y, 0.05);
         assert_eq!(points[2].x, 110.0);
-        // PBM 按"点"下标对齐：`,r` 表示第 0 点默认、第 1 点圆滑
-        assert_eq!(points[0].shape, PitchShape::Linear);
+        // PBM 按段下标对齐：第 0 段（点 0→1）省略 = S 型，第 1 段 `r` = R 型
+        assert_eq!(points[0].shape, PitchShape::S);
         assert_eq!(points[1].shape, PitchShape::R);
-        assert_eq!(points[2].shape, PitchShape::Linear);
 
         let env = note.envelope.as_ref().expect("envelope");
         assert!(env.percentage);

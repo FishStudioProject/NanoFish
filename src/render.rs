@@ -584,19 +584,13 @@ pub fn pitch_at(points: &[crate::ust::PitchPoint], x: f32) -> f32 {
                 return b.y;
             }
             let t = ((x - a.x) / span).clamp(0.0, 1.0);
-            // 拐点形状描述「从该点出发的这一段」，与 UTAU 的 PBM 顺序一致
+            // 段形状：`s` 直线；省略 = S 型（余弦缓入缓出）；`r` = R 型（前陡后缓）；
+            // `j` = J 型（前缓后陡）。与 OpenUtau MusicMath.InterpolateShape 一致。
             let eased = match a.shape {
-                PitchShape::S => 0.5 - 0.5 * (std::f32::consts::PI * t).cos(),
-                PitchShape::R => 1.0 - (0.5 - 0.5 * (std::f32::consts::PI * t).cos()),
-                PitchShape::J => {
-                    // 阶跃：段内保持起点值，走到段末才跳到终点
-                    if t >= 1.0 {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
                 PitchShape::Linear => t,
+                PitchShape::S => 0.5 - 0.5 * (std::f32::consts::PI * t).cos(),
+                PitchShape::R => (t * std::f32::consts::FRAC_PI_2).sin(),
+                PitchShape::J => 1.0 - (t * std::f32::consts::FRAC_PI_2).cos(),
             };
             return lerp(a.y, b.y, eased);
         }
@@ -1208,7 +1202,7 @@ Lyric=a
 NoteNum=60
 PBS=0;0
 PBW=500,500
-PBY=12,12
+PBY=120,120
 ";
         let project = UstProject::parse(ust).unwrap();
         let bank = OtoBank::parse(OTO);
@@ -1252,14 +1246,15 @@ PBY=12,12
             PitchPoint { x: 100.0, y: 2.0, shape: PitchShape::Linear },
         ];
         assert!(pitch_at(&s, 25.0) < 0.4, "S 形前段应更平缓");
-        assert!(pitch_at(&r, 25.0) > 1.0, "R 形前段应更陡");
+        // 线性在 1/4 处是 0.5（y 满量程 2.0）：R 型（SinEasingOut）应高于它
+        assert!(pitch_at(&r, 25.0) > 0.6, "R 形前段应更陡");
 
-        // J 形：段内保持起点值，到点跳变
+        // J 形（前缓后陡）：前段比线性低，末点等于终点
         let j = vec![
             PitchPoint { x: 0.0, y: 0.0, shape: PitchShape::J },
             PitchPoint { x: 100.0, y: 2.0, shape: PitchShape::Linear },
         ];
-        assert!(pitch_at(&j, 99.0).abs() < 1e-6, "J 形段内不应变化");
+        assert!(pitch_at(&j, 25.0) < 0.6, "J 形前段应更缓");
         assert!((pitch_at(&j, 100.0) - 2.0).abs() < 1e-6);
     }
 

@@ -12,7 +12,6 @@
 //!
 //! `resolve` 给定"前一个音符的歌词"和"当前歌词"，返回最合适的别名。
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::oto::{OtoBank, OtoEntry};

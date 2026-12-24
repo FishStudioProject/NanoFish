@@ -495,12 +495,6 @@ pub struct NfVoicebankInfo {
     pub kind: u32,
 }
 
-impl NfVoicebankInfo {
-    const fn empty() -> Self {
-        Self { name: [0; 64], image: [0; 128], alias_count: 0, kind: 3 }
-    }
-}
-
 /// 打开音源目录（含 oto.ini）；失败返回 NULL。
 #[no_mangle]
 pub unsafe extern "C" fn nanofish_voicebank_open(dir: *const c_char) -> *mut crate::voicebank::Voicebank {

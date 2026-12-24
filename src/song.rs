@@ -2,7 +2,6 @@
 
 use crate::oto::OtoBank;
 use crate::render::{self, RenderOptions, RenderOutput};
-use crate::tempo::TempoMap;
 use crate::ust::UstProject;
 use crate::voicebank::Voicebank;
 
@@ -175,17 +174,7 @@ mod tests {
     }
 
 
-    use super::*;
 
-    fn project(notes: &[(&str, u64, u32, Option<f32>)]) -> UstProject {
-        let mut text = String::from("[#SETTING]\nTempo=120\n");
-        for (i, (lyric, len, num, tempo)) in notes.iter().enumerate() {
-            text.push_str(&format!("[#{i:04}]\nLength={len}\nLyric={lyric}\nNoteNum={num}\n"));
-            if let Some(t) = tempo {
-                text.push_str(&format!("Tempo={t}\n"));
-            }
-        }
-        UstProject::parse(&text).unwrap()
-    }
+    use super::*;
 
 }

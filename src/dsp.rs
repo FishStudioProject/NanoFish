@@ -99,7 +99,12 @@ pub fn wsola_time_stretch(input: &[f32], ratio: f32, sr: u32) -> Vec<f32> {
     let mut out_pos = 0usize;
 
     while out_pos < out_len {
-        let target = prev_in + hop_in;
+        // 目标输入位置按「输出位置 / 拉伸比」算，而不是 prev_in + hop_in：
+        // 相似度对齐会把每帧的落点挪到最近的基音周期上（误差最多半个周期），
+        // 若按 prev_in 累加，这些误差会一直累积，实际拉伸比偏离设定值，
+        // 高倍率时尾部还会整段空掉（内容提前用尽）。按输出位置算就把误差
+        // 限制在单帧内、不累积。
+        let target = ((out_pos as f64 / ratio as f64).round() as usize).min(input.len());
         let natural = prev_in + hop_out;
         // 分析帧必须完整落在输入里，否则尾部会写出静音（长倍率拉伸时的“掉音”）
         let best = best_match(input, target, natural, search, sim)
@@ -149,11 +154,15 @@ fn best_match(input: &[f32], target: usize, natural: usize, search: usize, sim: 
     // 会整段被丢掉。以 target 为默认值后，相关度全 0 时位置保持理论前进量。
     let mut best = target.min(hi).max(lo);
     let mut best_corr = norm_corr(input, natural, best, sim);
-    let step = 2; // 2 采样点一步，够用且省一半计算
+    let step = 1;
     let mut cand = lo;
     while cand <= hi {
         let corr = norm_corr(input, natural, cand, sim);
-        if corr > best_corr {
+        // 周期信号里「差一个基音周期」的候选相关度几乎相同，随便挑一个会让
+        // 时间映射漂移（hop 变成 2 倍周期之类），拉伸比失准 → 变调后音高偏、
+        // 高音区尤其明显。相关度打平时取离理论位置 target 最近的那个。
+        let tie = (corr - best_corr).abs() <= 1e-4;
+        if corr > best_corr + 1e-4 || (tie && cand.abs_diff(target) < best.abs_diff(target)) {
             best_corr = corr;
             best = cand;
         }
@@ -262,17 +271,26 @@ pub fn resample_sinc(input: &[f32], ratio: f32) -> Vec<f32> {
     out
 }
 
-/// 16 抽头 Kaiser(β=6) 窗 sinc 单点取值。
+/// Kaiser(β=6) 窗 sinc 单点取值，抽头数随读取速率放大。
 ///
 /// `rate` 是读取速率（>1 = 快读 = 升调），降采样时按 `1/rate` 压带宽避免混叠。
+///
+/// 抽头数不能写死 16：升调 5~8 倍（高音区）时截止频率只有 1/rate，
+/// 16 抽头的过渡带太宽，2×截止处只压到 -40dB（rate=8 时仅 -18dB），
+/// 镜像/混叠漏进可听频段，听感就是高音区发毛、失真。
+/// 半宽取 `8*rate` 后 2×截止处降到 -60dB 以下；而输出点数同时少 rate 倍，
+/// 总计算量基本不变。
 fn sinc_sample(input: &[f32], pos: f64, rate: f64) -> f32 {
-    const HALF: i32 = 8; // 16 抽头
-    let cutoff = (1.0 / rate).min(1.0);
+    // cutoff 的单位是「周/样本」（0.5 = Nyquist）。按 rate 倍快读时输入里
+    // 超过 `0.5/rate` 的成分会折叠成假音，所以抗混叠截止必须取 0.5/rate；
+    // 早期写成 1/rate（正好高了一倍），升调 5~8 倍的高音区会漏出混叠。
+    let cutoff = (0.5 / rate).min(0.5);
+    let half = ((8.0 * rate).ceil() as i32).clamp(8, 512);
     let base = pos.floor() as isize;
     let frac = pos - base as f64;
     let mut acc = 0.0f64;
     let mut wsum = 0.0f64;
-    for k in -HALF + 1..=HALF {
+    for k in -half + 1..=half {
         let idx = base + k as isize;
         if idx < 0 || idx >= input.len() as isize {
             continue;
@@ -284,7 +302,7 @@ fn sinc_sample(input: &[f32], pos: f64, rate: f64) -> f32 {
         } else {
             (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
         };
-        let w = kaiser_window(t / HALF as f64, 6.0);
+        let w = kaiser_window(t / half as f64, 6.0);
         let coeff = sinc * w * cutoff;
         acc += input[idx as usize] as f64 * coeff;
         wsum += coeff;
@@ -740,6 +758,49 @@ mod tests {
         (0..n)
             .map(|i| (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin())
             .collect()
+    }
+
+    /// 高音区（升调 5~8 倍）的混叠：输入 8kHz 正弦按 5 倍快读，输出应是 40kHz，
+    /// 超过 24kHz 会折叠回 8kHz 的假音。抽头数固定 16 时滤波器压不住（-39dB），
+    /// 高音区听起来发毛/失真；抽头随 rate 放大后应压到 -70dB 以下。
+    #[test]
+    fn sinc_suppresses_aliasing_when_shifting_far_up() {
+        let sr = 48_000;
+        // 8kHz 按 5 倍快读会变成 40kHz，超过 Nyquist 折叠回 8kHz 的假音。
+        // 抗混叠截止应为 0.5/rate（旧代码写成 1/rate，高了一倍，高音区发毛）。
+        let input = sine(8_000.0, sr, 0.2);
+        for ratio in [5.0f32, 8.0] {
+            let out = resample_sinc(&input, ratio);
+            let skip = 64.min(out.len() / 4);
+            let body = &out[skip..out.len() - skip];
+            let rms = (body.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / body.len() as f64).sqrt();
+            assert!(rms < 0.05, "ratio={ratio} 混叠残留 rms={rms:.3}（输入幅度 1.0）");
+        }
+        // 截止以下的成分要保留：1kHz 按 5 倍 → 5kHz
+        let low = sine(1_000.0, sr, 0.2);
+        let out = resample_sinc(&low, 5.0);
+        let skip = 64.min(out.len() / 4);
+        let body = &out[skip..out.len() - skip];
+        let rms = (body.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / body.len() as f64).sqrt();
+        assert!(rms > 0.6, "截止以下不该被削掉 rms={rms:.3}");
+    }
+
+    /// 高倍率拉伸的时间映射：每帧的相似度对齐会把落点挪到最近的基音周期上，
+    /// 按 prev_in 累加会让拉伸比越走越偏，ratio=4 时尾部整段空掉（高音区掉音）。
+    #[test]
+    fn wsola_keeps_ratio_and_tail_at_high_stretch() {
+        let sr = 48_000;
+        let input = sine(300.0, sr, 0.5);
+        for ratio in [2.0f32, 4.0, 6.0] {
+            let out = wsola_time_stretch(&input, ratio, sr);
+            assert_eq!(out.len(), (input.len() as f64 * ratio as f64).round() as usize);
+            let tail = &out[out.len() * 9 / 10..];
+            let rms = (tail.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
+            assert!(rms > 0.5, "ratio={ratio} 尾部 rms={rms:.3}（应为 0.707，掉音了）");
+            let body = &out[4000..out.len() - 4000];
+            let rms_body = (body.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / body.len() as f64).sqrt();
+            assert!(rms_body > 0.6 && rms_body < 0.8, "ratio={ratio} 主体 rms={rms_body:.3}");
+        }
     }
 
     #[test]

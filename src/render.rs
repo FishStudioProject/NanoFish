@@ -246,6 +246,9 @@ where
                 note.index, note.lyric
             ));
             out.skipped_notes += 1;
+            // 没出声也要把歌词记进连音链：否则下一个音符的 VCV 前接元音丢了，
+            // 后面整段都会连锁失配（一个缺别名把余下所有音符拖成静音）。
+            prev_lyric = Some(lyric.to_string());
             continue;
         };
 
@@ -260,6 +263,7 @@ where
                     out.warnings
                         .push(format!("音符 #{}: 读不到波形 `{}`", note.index, entry.wav));
                     out.skipped_notes += 1;
+                    prev_lyric = Some(lyric.to_string());
                     continue;
                 }
             },
@@ -295,6 +299,7 @@ where
                 note.index, entry.offset_ms, entry.cutoff_ms
             ));
             out.skipped_notes += 1;
+            prev_lyric = Some(lyric.to_string());
             continue;
         }
         let segment = &source[start..end];

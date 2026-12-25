@@ -149,6 +149,16 @@ impl Voicebank {
                 out.push(format!("- {cur}"));
             }
             out.push(format!("- {form}"));
+            // 連続音音源常常只录了「前接元音」的 VCV 别名，没录 `- あ` 这类开头别名
+            // （重音テト連続音 887 条里只有一条 `- う`）。乐句开头没有前接元音时
+            // 退而用「同元音前接」的别名（`a あ`），否则整句第一音静音。
+            if prev_vowel.is_none() && self.kind == BankKind::Vcv {
+                if let Some(cur) = cur_vowel.as_deref() {
+                    for pf in prev_forms(cur) {
+                        out.push(format!("{pf} {form}"));
+                    }
+                }
+            }
             out.push(form.clone());
             if let Some(cur) = cur_vowel {
                 out.push(cur);
@@ -166,8 +176,17 @@ fn detect_kind(bank: &OtoBank) -> BankKind {
         let a = e.alias.trim();
         if a.starts_with("- ") || a.starts_with("－") {
             vcv += 1;
-        } else if a.contains(' ') && !a.starts_with('-') {
-            cvvc += 1;
+        } else if let Some((head, tail)) = a.split_once(' ') {
+            // `a ka`（前接元音 + 假名/音节）= VCV；`a k`（前接元音 + 纯辅音）= CVVC。
+            // 不能只看「有没有空格」：連続音音源可能一条 `- あ` 都没有（重音テト連続音
+            // 887 条里只有 `- う`），那种音源会被误判成 CVVC 而拿不到 VCV 的首音回退。
+            let is_vowel_head = head.len() == 1 && "aiueon".contains(head.to_ascii_lowercase().as_str());
+            let tail_has_vowel = tail.chars().any(|c| matches!(c, 'a' | 'i' | 'u' | 'e' | 'o'));
+            if is_vowel_head && tail_has_vowel {
+                vcv += 1;
+            } else if !a.starts_with('-') {
+                cvvc += 1;
+            }
         }
     }
     if vcv > 0 {
@@ -363,8 +382,35 @@ fn reading_forms(reading: &str) -> Vec<String> {
     } else if let Some(ro) = hiragana_to_romaji(reading) {
         forms.push(ro);
     }
+    // 假名异体：づ/ぢ 在多数音源里只录了 ず/じ（重音テト連続音就没有 づ），
+    // 追加同音写法，避免「づ」这种词整段失配。
+    if let Some(variant) = kana_variant(reading) {
+        forms.push(variant.clone());
+        if let Some(ro) = hiragana_to_romaji(&variant) {
+            forms.push(ro);
+        }
+    }
     forms.dedup();
     forms
+}
+
+/// 同音假名的另一种写法（づ→ず、ぢ→じ，含片假名）。
+fn kana_variant(s: &str) -> Option<String> {
+    let mapped: String = s
+        .chars()
+        .map(|c| match c {
+            'づ' => 'ず',
+            'ぢ' => 'じ',
+            'ヅ' => 'ズ',
+            'ヂ' => 'ジ',
+            _ => c,
+        })
+        .collect();
+    if mapped == s {
+        None
+    } else {
+        Some(mapped)
+    }
 }
 
 /// 读 `presamp.ini` 的 `[REPLACE]` 段（`ra,ら` 形式）。
@@ -621,6 +667,10 @@ mod tests {
 
         let bank = OtoBank::parse("a.wav=a,0,0,0,0,0\na.wav=a k,0,0,0,0,0\n");
         assert_eq!(detect_kind(&bank), BankKind::Cvvc);
+
+        // 一条 `- あ` 都没有的連続音音源也要认成 VCV
+        let bank = OtoBank::parse("a.wav=a a,0,0,0,0,0\na.wav=a ka,0,0,0,0,0\n");
+        assert_eq!(detect_kind(&bank), BankKind::Vcv);
     }
 
     #[test]
@@ -675,6 +725,35 @@ mod tests {
         assert_eq!(vb.alias_count(), 3);
         assert_eq!(vb.resolve(None, "ka").as_deref(), Some("- a"));
         assert_eq!(vb.resolve(Some("ka"), "ki").as_deref(), Some("a ki"));
+    }
+
+    #[test]
+    fn resolves_vcv_phrase_start_without_dash_alias() {
+        // 重音テト連続音 887 条别名里只有一条 `- う`，没有 `- あ`。
+        // 乐句开头（无前接元音）必须退回「同元音前接」的 VCV 别名，否则整句第一音静音。
+        let dir = std::env::temp_dir().join("nanofish-vb-vcv-start");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("oto.ini"),
+            "a.wav=a a,0,0,0,0,0\na.wav=a i,0,0,0,0,0\na.wav=i i,0,0,0,0,0\n",
+        )
+        .unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.kind, BankKind::Vcv);
+        assert_eq!(vb.resolve(None, "あ").as_deref(), Some("a a"));
+        assert_eq!(vb.resolve(None, "い").as_deref(), Some("i i"));
+        // 有前接元音时仍按真实前接来
+        assert_eq!(vb.resolve(Some("あ"), "い").as_deref(), Some("a i"));
+    }
+
+    #[test]
+    fn resolves_voiced_variant_kana() {
+        // 音源没有 づ，退回 ず
+        let dir = std::env::temp_dir().join("nanofish-vb-dakuten");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oto.ini"), "a.wav=ず,0,0,0,0,0\n").unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.resolve(None, "づ").as_deref(), Some("ず"));
     }
 
     #[test]

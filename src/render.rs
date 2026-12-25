@@ -145,7 +145,14 @@ where
     let total_notes = notes.len();
     let mut done_notes = 0usize;
 
-    for note in &notes {
+    // 各音符起点在歌曲时间轴上的毫秒位置：跨音符音高曲线要用
+    // （下一个音符的 PBS 起点为负时，那段过渡落在本音符的尾巴上）。
+    let note_start_ms: Vec<f32> = notes
+        .iter()
+        .map(|n| (tempo_map.samples_at(n.start_tick, sr) as f64 / sr as f64 * 1000.0) as f32)
+        .collect();
+
+    for (note_idx, note) in notes.iter().enumerate() {
         // 进度：每处理完一个音符报一次（宿主据此画进度条）
         if let Some(cb) = &opts.progress {
             cb(done_notes, total_notes);
@@ -309,36 +316,80 @@ where
             .round()
             .max(1.0) as usize;
         let pitch_ratio = 2f32.powf((note.note_num - origin_note) as f32 / 12.0);
-        let time_ratio = target_len as f32 / segment.len() as f32;
+
+        // preutterance（预发音）：采样的「元音起点」必须落在音符起点上。
+        // 所以只把「元音起点之后」的部分拉成音符长度，前面的 preutterance
+        // 按同一比例跟着伸缩（lead），音频从 音符起点 - lead 开始。
+        // 早期把整个采样压成「音符长度」再往前挪 preutterance：連続音音源
+        // preutterance 260ms、音符只有 163ms 时，元音会跑到音符起点前 200ms，
+        // 听感就是每个音符各唱各的、整首不连贯。
+        let pre_ms = note.pre_utterance.unwrap_or(entry.preutterance_ms).max(0.0);
+        let pre_samples = (ms(pre_ms) as usize).min(segment.len().saturating_sub(1));
+        let tail_src = (segment.len() - pre_samples).max(1);
+        let stretch = target_len as f32 / tail_src as f32;
+        let lead = (pre_samples as f32 * stretch).round() as usize;
+        let rendered_len = target_len + lead;
+        let lead_ms = lead as f32 / sr as f32 * 1000.0;
 
         let mut rendered = dsp::psola(
             segment,
             ResampleParams {
                 pitch_ratio,
-                time_ratio,
+                time_ratio: stretch,
                 sample_rate: sr,
             },
         );
-        rendered.resize(target_len, 0.0);
-        rendered.truncate(target_len);
+        rendered.resize(rendered_len, 0.0);
+        rendered.truncate(rendered_len);
 
         // 音高曲线（PBS/PBW/PBY）：按半音偏移重采样，再把时长拉回音符长度。
         // 曲线坐标是「相对音符起点的毫秒」，而 rendered 的 0 点在音符起点之前
         // preutterance 毫秒处，所以要减去这个偏移。
-        if let Some(bend) = &note.pitch {
-            let points = bend.points();
-            // 全零曲线是「画了但没弯」，直接跳过，省一次整段重采样
-            let bends = points.iter().any(|p| p.y.abs() > 1e-4);
-            if points.len() >= 2 && bends {
-                let pre_ms = note.pre_utterance.unwrap_or(entry.preutterance_ms).max(0.0);
-                let bent = dsp::apply_pitch_curve(&rendered, sr, |t_ms| {
-                    pitch_at(&points, t_ms - pre_ms)
-                });
-                let ratio = target_len as f32 / bent.len().max(1) as f32;
-                rendered = dsp::wsola_time_stretch(&bent, ratio, sr);
-                rendered.resize(target_len, 0.0);
-                rendered.truncate(target_len);
-            }
+        //
+        // 跨音符：下一个音符的曲线起点若在它自己之前（PBS 的 x 为负，UTAU 的
+        // 标准画法），那段过渡属于本音符的尾巴，必须在本音符上渲染；否则音符
+        // 边界处音高硬跳，听感就是不连贯。这里取下一个会发声的音符做「接力」。
+        let next_lead = notes
+            .iter()
+            .enumerate()
+            .skip(note_idx + 1)
+            .find(|(_, n)| !n.is_rest())
+            .and_then(|(j, n)| {
+                let pts = n.pitch.as_ref()?.points();
+                if pts.len() < 2 || pts[0].x >= -0.01 {
+                    return None;
+                }
+                if !pts.iter().any(|p| p.y.abs() > 1e-4) {
+                    return None;
+                }
+                Some((note_start_ms[j], n.note_num, pts))
+            });
+
+        let own_points = note.pitch.as_ref().map(|b| b.points()).unwrap_or_default();
+        // 全零曲线是「画了但没弯」，不触发重采样，省一次整段处理
+        let own_bends = own_points.len() >= 2 && own_points.iter().any(|p| p.y.abs() > 1e-4);
+        if own_bends || next_lead.is_some() {
+            let own_start_ms = note_start_ms[note_idx];
+            let base_num = note.note_num as f32;
+            let bent = dsp::apply_pitch_curve(&rendered, sr, |t_ms| {
+                // t_ms 相对 rendered 起点（= 音符起点 - lead）
+                let abs = own_start_ms - lead_ms + t_ms;
+                if let Some((next_start, next_num, ref npts)) = next_lead {
+                    if abs >= next_start + npts[0].x && abs < next_start {
+                        // 下一个音符的过渡段：用它的绝对音高，再折回本音符的基准
+                        return (next_num as f32 + pitch_at(npts, abs - next_start)) - base_num;
+                    }
+                }
+                if own_bends {
+                    pitch_at(&own_points, abs - own_start_ms)
+                } else {
+                    0.0
+                }
+            });
+            let ratio = rendered_len as f32 / bent.len().max(1) as f32;
+            rendered = dsp::wsola_time_stretch(&bent, ratio, sr);
+            rendered.resize(rendered_len, 0.0);
+            rendered.truncate(rendered_len);
         }
 
         // 颤音：VBR 的 length / in / out 都是百分比，只有 period 是毫秒
@@ -359,27 +410,39 @@ where
                     // UTAU: 漂移是深度的百分比（drift 100 = 整体上移一个 depth）
                     drift_cents: depth * v.drift / 100.0,
                 };
-                rendered = crate::dsp::apply_vibrato(&rendered, sr, &params);
+                // 只对音符本体（元音起点之后）加颤音：lead 段属于前一个元音
+                let body = lead.min(rendered.len());
+                let vibrated = crate::dsp::apply_vibrato(&rendered[body..], sr, &params);
+                if vibrated.len() == rendered.len() - body {
+                    rendered[body..].copy_from_slice(&vibrated);
+                } else {
+                    rendered = vibrated;
+                }
             }
         }
 
-        // UST 的音量包络（Envelope）
+        // UST 的音量包络（Envelope）：p1 从音符起点算，所以只作用于元音起点之后
         if let Some(env) = &note.envelope {
-            apply_envelope(&mut rendered, env, sr);
+            let body = lead.min(rendered.len());
+            apply_envelope(&mut rendered[body..], env, sr);
         }
 
         // 交界处按 oto overlap 做汉宁淡入淡出，近似 UTAU 的交叉淡化
         // 音符自己的 VoiceOverlap 覆盖 oto 的 overlap（UTAU 语义：负数 = 不留重叠）
         // 至少 4ms 淡入淡出，避免音符边缘出现咔哒声
         let overlap_ms = note.voice_overlap.unwrap_or(entry.overlap_ms);
-        let fade_ms = if overlap_ms < 0.0 { 4.0 } else { overlap_ms.max(4.0) };
-        let fade = (ms(fade_ms).max(1) as usize).min(rendered.len() / 2);
-        apply_edges(&mut rendered, fade);
+        // 淡入只用很短的过渡：連続音音源的采样开头本来就是上一个元音
+        // （重音テト連続音 overlap=122ms），若按 overlap 淡入，等于每个音符都
+        // 在上一个音符的尾巴上重新起音，听感一段一段、不连贯。
+        // 淡出仍按 overlap，与下一个音符的起始段交叉淡化。
+        let fade_out_ms = if overlap_ms < 0.0 { 4.0 } else { overlap_ms.max(4.0) };
+        let fade_out = (ms(fade_out_ms).max(1) as usize).min(rendered.len() / 2);
+        let fade_in = (ms(5.0).max(1) as usize).min(rendered.len() / 2);
+        apply_edge_fades(&mut rendered, fade_in, fade_out);
 
-        // 元音起点对齐音符位置：声音从 preutterance 之前开始
-        let pre = ms(note.pre_utterance.unwrap_or(entry.preutterance_ms)).max(0) as usize;
+        // 元音起点对齐音符位置：声音从 音符起点 - lead 开始
         let insert_at = tempo_map.samples_at(note.start_tick, sr).round() as usize;
-        let insert_at = insert_at.saturating_sub(pre);
+        let insert_at = insert_at.saturating_sub(lead);
 
         // Velocity / Intensity → 增益（UTAU 里 100 为原值，可到 200）
         let velocity = note.velocity.map(|v| (v as f32 / 100.0).clamp(0.0, 2.0)).unwrap_or(1.0);
@@ -604,16 +667,24 @@ pub fn pitch_at(points: &[crate::ust::PitchPoint], x: f32) -> f32 {
 }
 
 /// 汉宁窗淡入淡出（`fade = 0` 时不做处理）。
-fn apply_edges(buf: &mut [f32], fade: usize) {
-    if fade == 0 || buf.len() < 2 {
+fn apply_edge_fades(buf: &mut [f32], fade_in: usize, fade_out: usize) {
+    if buf.len() < 2 {
         return;
     }
-    let n = fade as f32;
-    for i in 0..fade {
-        let w = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / n).cos();
-        buf[i] *= w;
-        let j = buf.len() - 1 - i;
-        buf[j] *= w;
+    if fade_in > 0 {
+        let n = fade_in as f32;
+        for i in 0..fade_in.min(buf.len()) {
+            let w = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / n).cos();
+            buf[i] *= w;
+        }
+    }
+    if fade_out > 0 {
+        let n = fade_out as f32;
+        for i in 0..fade_out.min(buf.len()) {
+            let w = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / n).cos();
+            let j = buf.len() - 1 - i;
+            buf[j] *= w;
+        }
     }
 }
 
@@ -1195,6 +1266,71 @@ NoteNum=60
         // 淡出段从 x3（距终点 10ms）开始，到终点 x4 收到 v4=0
         assert!(buf[750] < 0.7, "淡出段应已衰减: {}", buf[750]);
         assert!(buf[200] > 0.99, "淡出前应保持音量: {}", buf[200]);
+    }
+
+    /// 元音起点对齐音符起点：preutterance 只是「采样起点 → 元音起点」的距离，
+    /// 元音必须落在音符起点上。早期把整个采样压成音符长度，preutterance 会被
+    /// 一起压缩，元音跑到音符起点之前（連続音 pre 260ms、音符 163ms 时偏 200ms）。
+    #[test]
+    fn vowel_onset_aligns_with_note_start() {
+        let sr = 48_000u32;
+        // 采样：前 100ms 静音（preutterance 段），之后 400ms 的 300Hz 音
+        let mut sample = vec![0.0f32; sr as usize / 10];
+        sample.extend(tone(300.0, sr, 0.4).0);
+        // 音符 240 tick @120BPM = 250ms，和采样长度（500ms）不同才会暴露压缩错位。
+        // 前面放一个休止，让音符起点不在 0（否则 lead 被 saturating_sub 截掉）。
+        let ust = "[#0000]\nLength=480\nLyric=R\nNoteNum=60\n[#0001]\nLength=240\nLyric=a\nNoteNum=60\n";
+        let project = UstProject::parse(ust).unwrap();
+        let bank = OtoBank::parse("vowel.wav=a,0,0,0,100,10\n");
+        let opts = RenderOptions { origin_note: Some(60), ..Default::default() };
+        let out = render(&project, &bank, &opts, |_| Some((sample.clone(), sr)));
+        let rms = |a: usize, b: usize| -> f32 {
+            let s = &out.samples[a..b];
+            (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
+        };
+        // 音符起点在 0.5s = 24000 样本；起点前 30ms 应仍是静音（元音没提前）
+        assert!(rms(22_560, 24_000) < 0.01, "元音提前了: {}", rms(22_560, 24_000));
+        // 起点之后应立刻有声
+        assert!(rms(24_100, 25_600) > 0.05, "元音没有落在音符起点: {}", rms(24_100, 25_600));
+    }
+
+    /// 跨音符音高曲线：下一个音符的 PBS 起点在它自己之前（UTAU 的标准画法，
+    /// x 为负），那段过渡落在上一个音符的尾巴上，必须在上一个音符里渲染，
+    /// 否则音符边界音高硬跳、听感不连贯。
+    #[test]
+    fn next_note_lead_in_bends_previous_tail() {
+        let head = "\
+[#SETTING]
+Tempo=120
+[#0000]
+Length=480
+Lyric=a
+NoteNum=60
+[#0001]
+Length=480
+Lyric=a
+NoteNum=72
+";
+        let with_lead = format!("{head}PBS=-100;-120\nPBW=100\nPBY=0\n");
+        let bank = OtoBank::parse(OTO);
+        let opts = RenderOptions { origin_note: Some(60), ..Default::default() };
+
+        // 过渡段 0.4..0.5s（第二个音符起点前 100ms），中点约 +6 半音 = 311Hz
+        let project = UstProject::parse(&with_lead).unwrap();
+        let out = render(&project, &bank, &opts, |_| Some(tone(220.0, 48_000, 2.0)));
+        let mid = &out.samples[21_500..22_600];
+        let f0 = dsp::estimate_f0(mid, 48_000).expect("voiced");
+        assert!(
+            (270.0..360.0).contains(&f0),
+            "跨音符过渡中点应在 220~440Hz 之间，实际 {f0}"
+        );
+
+        // 对照组：没有曲线时，同一位置仍应停在第一个音符的 220Hz
+        let project = UstProject::parse(head).unwrap();
+        let out = render(&project, &bank, &opts, |_| Some(tone(220.0, 48_000, 2.0)));
+        let mid = &out.samples[21_500..22_600];
+        let f0 = dsp::estimate_f0(mid, 48_000).expect("voiced");
+        assert!((f0 - 220.0).abs() < 20.0, "无曲线时应保持 220Hz，实际 {f0}");
     }
 
     #[test]

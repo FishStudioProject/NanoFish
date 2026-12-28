@@ -327,8 +327,21 @@ where
         let pre_samples = (ms(pre_ms) as usize).min(segment.len().saturating_sub(1));
         // oto 的「固定部分」（consonant）：这段 1:1 播放，不跟着音符长度拉伸。
         // 否则长音符会把辅音一起拉长（UTAU 的固定部分语义）。
-        let cons_samples = (ms(entry.consonant_ms).max(0) as usize)
+        let cons_base = (ms(entry.consonant_ms).max(0) as usize)
             .min(segment.len().saturating_sub(1));
+        // UTAU 的 Velocity 是「子音速度」（100 = 原速，200 = 两倍速 → 子音时长减半），
+        // 不是音量；音量是 Intensity。早期把 Velocity 也当增益，等于调子音速度时
+        // 顺带改了音量。
+        let cons_speed = note
+            .velocity
+            .map(|v| (v as f32 / 100.0).clamp(0.0, 2.0))
+            .unwrap_or(1.0);
+        let cons_samples = if cons_speed > 0.01 {
+            ((cons_base as f32) / cons_speed).round() as usize
+        } else {
+            cons_base
+        }
+        .min(segment.len().saturating_sub(1));
         // 伸缩比例与 lead 由「元音起点必须落在音符起点」定出来：
         //   consonant 在元音起点之前 → 固定前缀 + 过渡段按比例
         //   consonant 越过元音起点     → 固定前缀已含元音起点，lead 就是 preutterance
@@ -480,10 +493,9 @@ where
         let insert_at = tempo_map.samples_at(note.start_tick, sr).round() as usize;
         let insert_at = insert_at.saturating_sub(lead);
 
-        // Velocity / Intensity → 增益（UTAU 里 100 为原值，可到 200）
-        let velocity = note.velocity.map(|v| (v as f32 / 100.0).clamp(0.0, 2.0)).unwrap_or(1.0);
+        // 音量 = Intensity（UTAU 里 100 为原值，可到 200）；Velocity 只算子音速度
         let intensity = note.intensity.map(|v| (v as f32 / 100.0).clamp(0.3, 2.0)).unwrap_or(1.0);
-        let gain = velocity * intensity;
+        let gain = intensity;
         for (i, s) in rendered.iter().enumerate() {
             if let Some(dst) = out.samples.get_mut(insert_at + i) {
                 *dst += *s * gain;
@@ -532,7 +544,7 @@ fn expand_cvvc(
     tempo_map: &crate::tempo::TempoMap,
     _ticks_per_beat: u32,
 ) -> Vec<crate::ust::UstNote> {
-    use crate::voicebank::{consonant_of, vowel_of, BankKind};
+    use crate::voicebank::BankKind;
     let Some(vb) = voicebank else {
         return project.notes.clone();
     };
@@ -1171,10 +1183,11 @@ Envelope=0,5,35,0,100,100,0
     }
 
     #[test]
-    fn velocity_scales_amplitude() {
-        let project = |velocity: i32| {
+    fn intensity_scales_amplitude() {
+        // UTAU 里音量是 Intensity；Velocity 是子音速度（见 velocity_changes_consonant_length）
+        let project = |intensity: i32| {
             UstProject::parse(&format!(
-                "[#0000]\nLength=480\nLyric=a\nNoteNum=60\nVelocity={velocity}\n"
+                "[#0000]\nLength=480\nLyric=a\nNoteNum=60\nIntensity={intensity}\n"
             ))
             .unwrap()
         };
@@ -1381,6 +1394,31 @@ NoteNum=60
         };
         // 音符起点 = 0.5s = 24000 样本；固定部分 100ms 不拉伸 → 起点前 90ms 应有声
         assert!(rms(19_200, 19_680) > 0.02, "辅音被压短了: {}", rms(19_200, 19_680));
+    }
+
+    /// Velocity 是子音速度（不是音量）：200 = 两倍速 → 子音时长减半。
+    #[test]
+    fn velocity_changes_consonant_length() {
+        let sr = 48_000u32;
+        let mut sample = tone(150.0, sr, 0.1).0;
+        sample.extend(tone(300.0, sr, 0.4).0);
+        let head = "[#0000]\nLength=480\nLyric=R\nNoteNum=60\n[#0001]\nLength=240\nLyric=a\nNoteNum=60\n";
+        let bank = OtoBank::parse("vowel.wav=a,0,100,0,100,10\n");
+        let opts = RenderOptions { origin_note: Some(60), ..Default::default() };
+        let rms = |out: &RenderOutput, a: usize, b: usize| -> f32 {
+            let s = &out.samples[a..b];
+            (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
+        };
+
+        // Velocity=100（默认）：子音 100ms → 起点前 90ms 有声
+        let project = UstProject::parse(head).unwrap();
+        let out = render(&project, &bank, &opts, |_| Some((sample.clone(), sr)));
+        assert!(rms(&out, 19_200, 19_680) > 0.02, "默认子音应在起点前 90ms 有声");
+
+        // Velocity=200：两倍速 → 子音 50ms → 起点前 90ms 已无声
+        let project = UstProject::parse(&format!("{head}Velocity=200\n")).unwrap();
+        let out = render(&project, &bank, &opts, |_| Some((sample.clone(), sr)));
+        assert!(rms(&out, 19_200, 19_680) < 0.01, "Velocity=200 应把子音压到 50ms");
     }
 
     /// 跨音符音高曲线：下一个音符的 PBS 起点在它自己之前（UTAU 的标准画法，

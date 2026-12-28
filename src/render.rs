@@ -325,20 +325,56 @@ where
         // 听感就是每个音符各唱各的、整首不连贯。
         let pre_ms = note.pre_utterance.unwrap_or(entry.preutterance_ms).max(0.0);
         let pre_samples = (ms(pre_ms) as usize).min(segment.len().saturating_sub(1));
-        let tail_src = (segment.len() - pre_samples).max(1);
-        let stretch = target_len as f32 / tail_src as f32;
-        let lead = (pre_samples as f32 * stretch).round() as usize;
+        // oto 的「固定部分」（consonant）：这段 1:1 播放，不跟着音符长度拉伸。
+        // 否则长音符会把辅音一起拉长（UTAU 的固定部分语义）。
+        let cons_samples = (ms(entry.consonant_ms).max(0) as usize)
+            .min(segment.len().saturating_sub(1));
+        // 伸缩比例与 lead 由「元音起点必须落在音符起点」定出来：
+        //   consonant 在元音起点之前 → 固定前缀 + 过渡段按比例
+        //   consonant 越过元音起点     → 固定前缀已含元音起点，lead 就是 preutterance
+        let (stretch, lead) = if cons_samples <= pre_samples {
+            let s = target_len as f32 / (segment.len() - pre_samples).max(1) as f32;
+            (
+                s,
+                (cons_samples as f32 + (pre_samples - cons_samples) as f32 * s).round() as usize,
+            )
+        } else {
+            let s = ((pre_samples + target_len) as f32 - cons_samples as f32).max(1.0)
+                / (segment.len() - cons_samples).max(1) as f32;
+            (s, pre_samples)
+        };
         let rendered_len = target_len + lead;
         let lead_ms = lead as f32 / sr as f32 * 1000.0;
 
-        let mut rendered = dsp::psola(
-            segment,
-            ResampleParams {
-                pitch_ratio,
-                time_ratio: stretch,
-                sample_rate: sr,
-            },
-        );
+        let mut rendered = if cons_samples == 0 {
+            dsp::psola(
+                segment,
+                ResampleParams {
+                    pitch_ratio,
+                    time_ratio: stretch,
+                    sample_rate: sr,
+                },
+            )
+        } else {
+            let mut head = dsp::psola(
+                &segment[..cons_samples],
+                ResampleParams {
+                    pitch_ratio,
+                    time_ratio: 1.0,
+                    sample_rate: sr,
+                },
+            );
+            let tail = dsp::psola(
+                &segment[cons_samples..],
+                ResampleParams {
+                    pitch_ratio,
+                    time_ratio: stretch,
+                    sample_rate: sr,
+                },
+            );
+            head.extend(tail);
+            head
+        };
         rendered.resize(rendered_len, 0.0);
         rendered.truncate(rendered_len);
 
@@ -1324,6 +1360,27 @@ NoteNum=60
         assert!(rms(22_560, 24_000) < 0.01, "元音提前了: {}", rms(22_560, 24_000));
         // 起点之后应立刻有声
         assert!(rms(24_100, 25_600) > 0.05, "元音没有落在音符起点: {}", rms(24_100, 25_600));
+    }
+
+    /// oto 的 consonant（固定部分）不随音符长度拉伸：长音只拉元音段。
+    #[test]
+    fn consonant_part_is_not_stretched() {
+        let sr = 48_000u32;
+        // 前 100ms 是「辅音」（150Hz），后 400ms 是「元音」（300Hz）
+        let mut sample = tone(150.0, sr, 0.1).0;
+        sample.extend(tone(300.0, sr, 0.4).0);
+        // 休止 0.5s 后一个 250ms 的音符；consonant=preutterance=100ms
+        let ust = "[#0000]\nLength=480\nLyric=R\nNoteNum=60\n[#0001]\nLength=240\nLyric=a\nNoteNum=60\n";
+        let project = UstProject::parse(ust).unwrap();
+        let bank = OtoBank::parse("vowel.wav=a,0,100,0,100,10\n");
+        let opts = RenderOptions { origin_note: Some(60), ..Default::default() };
+        let out = render(&project, &bank, &opts, |_| Some((sample.clone(), sr)));
+        let rms = |a: usize, b: usize| -> f32 {
+            let s = &out.samples[a..b];
+            (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
+        };
+        // 音符起点 = 0.5s = 24000 样本；固定部分 100ms 不拉伸 → 起点前 90ms 应有声
+        assert!(rms(19_200, 19_680) > 0.02, "辅音被压短了: {}", rms(19_200, 19_680));
     }
 
     /// 跨音符音高曲线：下一个音符的 PBS 起点在它自己之前（UTAU 的标准画法，

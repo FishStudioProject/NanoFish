@@ -6,10 +6,9 @@
 //! UST 音符 → oto.ini 定位 → 切片 → TD-PSOLA(音高/时长) → 按 tick 摆放 → 加窗混合
 //! ```
 //!
-//! 当前是骨架实现，刻意保持可读、可测：
-//! * 只支持单音源、每个音符一个别名（CV/VCV 的拼接在 Phase 1.3）；
-//! * 包络/颤音暂未作用到音频；
-//! * 音符交界用 `overlap` 毫秒的汉宁窗淡入淡出近似交叉淡化。
+//! 支持：音素器（CV / VCV / CVVC + 注音 + presamp [REPLACE]）、音高曲线
+//! （含跨音符的负起点段）、五点包络（含 `%` 模式）、颤音、呼吸音、
+//! TempoMap 变速、overlap 交叉淡化。
 
 use std::path::{Path, PathBuf};
 
@@ -133,9 +132,9 @@ where
 
     let mut prev_lyric: Option<String> = None;
     let notes = expand_cvvc(project, voicebank, &tempo_map, opts.ticks_per_beat);
-    // 同一时刻只允许一个音符在唱：后一个音符的起点若早于前一个的终点，
-    // 就把前一个截断（多轨尚未实现，重叠会让两段声音叠在一起变成双重唱）。
-    let notes = trim_overlaps(&notes);
+    // 按起点排序。重叠的音符保持原长：UTAU 同轨重叠时两个音符都会发声
+    // （早期会把前一个截短，连时长一起压缩，听感是被加速演唱）。
+    let notes = sort_notes(&notes);
 
     // 变调基准：显式给了就用，否则从音源采样检测（见 RenderOptions::origin_note）
     let origin_note = opts
@@ -277,10 +276,11 @@ where
         };
         let (mut source, source_sr) = source;
 
-        // 采样率不一致时先线性重采样到工程采样率
+        // 采样率不一致时重采样到工程采样率。降采样必须带抗混叠：
+        // 线性插值会把高于新 Nyquist 的频率折回来（96k 音源的 30kHz 会变成 18kHz 假音）。
         if source_sr != sr {
             let ratio = source_sr as f32 / sr as f32;
-            source = dsp::resample_linear(&source, ratio);
+            source = dsp::resample_sinc(&source, ratio);
         }
 
         let ms = |v: f32| (v * sr as f32 / 1000.0).round() as isize;
@@ -479,28 +479,13 @@ where
 ///
 /// 采用常见的 ADSR 解读：从 (0, v1) 保持到 p1，在 p2 到达 v2，
 /// 保持到 p3 的 v3，再在结尾衰减到 v4；p/v 都是 0..100 的百分比。
-/// 去掉音符在时间上的重叠：按起点排序，后一个音符的起点若早于
-/// 前一个的终点，则把前一个的时值截到「下一个起点」。
-/// 休止符也参与裁剪——它们不发声，但同样占用时间，不能和相邻音符叠在一起。
+/// 按起点稳定排序（起点相同保持原顺序）。
 ///
-/// 这一步保证「同一时刻只有一个音符在演唱」。引擎的混音是直接相加
-/// （`*dst += *s`），不裁剪的话重叠处会出现两个音同时响。
-fn trim_overlaps(notes: &[crate::ust::UstNote]) -> Vec<crate::ust::UstNote> {
+/// 不截短重叠的音符：UTAU 里同轨重叠的音符会同时发声，截短会把
+/// 前一个音符的时值一起压掉（听感变成加速演唱）。
+fn sort_notes(notes: &[crate::ust::UstNote]) -> Vec<crate::ust::UstNote> {
     let mut out: Vec<crate::ust::UstNote> = notes.to_vec();
-    // 按起点稳定排序，起点相同则保持原顺序
     out.sort_by_key(|n| n.start_tick);
-
-    for i in 0..out.len().saturating_sub(1) {
-        let next_start = out[i + 1].start_tick;
-        let cur = &mut out[i];
-        if cur.start_tick + cur.length_ticks > next_start {
-            let available = next_start.saturating_sub(cur.start_tick);
-            cur.length_ticks = available;
-        }
-    }
-
-    // 截断后长度为 0 的音符直接丢掉（否则会渲染出空段）
-    out.retain(|n| n.length_ticks > 0);
     out
 }
 
@@ -583,11 +568,15 @@ fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope, sample_rate: u32)
     let dur_ms = buf.len() as f32 / sr * 1000.0;
     let gain_of = |v: f32| (v / 100.0).clamp(0.0, 4.0);
 
-    let x1 = env.p1.max(0.0);
-    let x2 = x1 + env.p2.max(0.0);
-    let x4 = (dur_ms - env.p4.unwrap_or(0.0).max(0.0)).max(0.0);
-    let x3 = (x4 - env.p3.max(0.0)).max(0.0);
-    let x5 = x2 + env.p5.unwrap_or(0.0).max(0.0);
+    // Envelope 行尾的 `%` 表示 p1..p5 是音符长度的百分比（UTAU 的 % 模式）。
+    // 不换算的话整条包络会被当成毫秒，位置全错。
+    let scale = if env.percentage { dur_ms / 100.0 } else { 1.0 };
+
+    let x1 = env.p1.max(0.0) * scale;
+    let x2 = x1 + env.p2.max(0.0) * scale;
+    let x4 = (dur_ms - env.p4.unwrap_or(0.0).max(0.0) * scale).max(0.0);
+    let x3 = (x4 - env.p3.max(0.0) * scale).max(0.0);
+    let x5 = x2 + env.p5.unwrap_or(0.0).max(0.0) * scale;
 
     let mut pts: Vec<(f32, f32)> = Vec::with_capacity(5);
     pts.push((x1, gain_of(env.v1)));
@@ -629,10 +618,10 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 /// 音高曲线在 `x` 毫秒处的半音偏移，按 PBM 形状插值。
 ///
-/// * `s`（S 形）：两端平缓、中间陡，用余弦缓动；
-/// * `r`（反 S 形）：两端陡、中间平缓，用反向余弦缓动；
-/// * `j`（阶跃）：到点才跳变，段内保持起点值；
-/// * 其它按线性处理。
+/// * `s`：直线（`PitchShape::Linear`）；
+/// * 省略 / 未知：S 形（余弦缓入缓出，UTAU 的「曲線」）；
+/// * `r`：R 型（前陡后缓，`sin`）；
+/// * `j`：J 型（前缓后陡，`1-cos`）。
 ///
 /// 曲线之外保持端点值（不延伸到 ±∞），这样只有中间一段被弯。
 pub fn pitch_at(points: &[crate::ust::PitchPoint], x: f32) -> f32 {
@@ -819,7 +808,7 @@ where
     votes
         .into_iter()
         .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        .map(|(note, _)| note.clamp(24, 96))
+        .map(|(note, _)| note.clamp(12, 108))
         .unwrap_or(FALLBACK)
 }
 
@@ -1255,7 +1244,7 @@ NoteNum=60
             v2: 100.0,
             v3: 100.0,
             v4: 0.0,
-            percentage: true,
+            percentage: false,
             p4: Some(0.0),
             p5: None,
             v5: None,
@@ -1266,6 +1255,29 @@ NoteNum=60
         // 淡出段从 x3（距终点 10ms）开始，到终点 x4 收到 v4=0
         assert!(buf[750] < 0.7, "淡出段应已衰减: {}", buf[750]);
         assert!(buf[200] > 0.99, "淡出前应保持音量: {}", buf[200]);
+    }
+
+    #[test]
+    fn envelope_percentage_mode_uses_note_length() {
+        // `%` 模式：p3=10 表示「距终点 10% 音符长度」。1000 样本 = 20.8ms，
+        // 10% 约 2.08ms（100 样本）；毫秒语义下会从 10ms（480 样本）才开始淡出。
+        let mut buf = vec![1.0f32; 1_000];
+        let env = crate::ust::Envelope {
+            p1: 0.0,
+            p2: 0.0,
+            p3: 10.0,
+            v1: 100.0,
+            v2: 100.0,
+            v3: 100.0,
+            v4: 0.0,
+            percentage: true,
+            p4: Some(0.0),
+            p5: None,
+            v5: None,
+        };
+        apply_envelope(&mut buf, &env, 48_000);
+        assert!(buf[950].abs() < 0.6, "% 模式应在末尾 10% 内衰减: {}", buf[950]);
+        assert!(buf[600] > 0.99, "末尾 10% 之前应保持音量: {}", buf[600]);
     }
 
     /// 元音起点对齐音符起点：preutterance 只是「采样起点 → 元音起点」的距离，
@@ -1434,9 +1446,8 @@ PBY=120,120
     }
 
     #[test]
-    fn trims_overlapping_notes_so_only_one_sings() {
-        // 引擎混音是直接相加（*dst += *s）。若两个音符时间重叠，
-        // 会出现两个音同时响（双重唱）。trim_overlaps 必须把前一个截断。
+    fn overlapping_notes_both_sing() {
+        // UTAU 同轨重叠时两个音符都会发声；早期会截短前一个（连时长一起压缩）。
         let a = crate::ust::UstNote {
             index: 0, start_tick: 0, length_ticks: 960, lyric: "a".into(),
             note_num: 60, velocity: None, intensity: None, modulation: None,
@@ -1450,18 +1461,11 @@ PBY=120,120
         b.length_ticks = 480;
         b.lyric = "i".into();
 
-        let trimmed = trim_overlaps(&[a.clone(), b.clone()]);
-        assert_eq!(trimmed.len(), 2);
-        assert_eq!(trimmed[0].start_tick, 0);
-        assert_eq!(trimmed[0].length_ticks, 480, "前一个应被截到下一个起点");
-        assert_eq!(trimmed[1].start_tick, 480);
-        assert_eq!(trimmed[1].length_ticks, 480, "后一个不受影响");
-
-        // 不重叠的音符不应被改动
-        let mut c = a.clone();
-        c.start_tick = 960;
-        let untouched = trim_overlaps(&[a.clone(), c]);
-        assert_eq!(untouched[0].length_ticks, 960);
-        assert_eq!(untouched[1].length_ticks, 960);
+        let sorted = sort_notes(&[b.clone(), a.clone()]);
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].start_tick, 0);
+        assert_eq!(sorted[0].length_ticks, 960, "重叠的音符不应被截短");
+        assert_eq!(sorted[1].start_tick, 480);
+        assert_eq!(sorted[1].length_ticks, 480);
     }
 }

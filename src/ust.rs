@@ -338,7 +338,8 @@ impl UstProject {
 
     /// 最后一个音符结束位置（tick）。
     pub fn duration_ticks(&self) -> u64 {
-        self.notes.last().map(UstNote::end_tick).unwrap_or(0)
+        // 取所有音符的最大终点：音符块不按 start 排序时，只看最后一个会截掉尾部。
+        self.notes.iter().map(UstNote::end_tick).max().unwrap_or(0)
     }
 }
 

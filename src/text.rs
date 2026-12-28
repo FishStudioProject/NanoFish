@@ -7,7 +7,7 @@ use std::borrow::Cow;
 /// 解码结果。
 pub struct Decoded {
     pub text: Cow<'static, str>,
-    /// `utf-8` / `utf-8-bom` / `shift_jis`
+    /// `utf-8` / `shift_jis`
     pub encoding: &'static str,
 }
 

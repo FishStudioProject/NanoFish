@@ -90,10 +90,15 @@ impl Wav {
                     if body.len() < 16 {
                         return Err(WavError::Format("fmt chunk 过短".into()));
                     }
-                    let format = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                    let mut format = u16::from_le_bytes(body[0..2].try_into().unwrap());
                     let channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
                     let rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
                     let bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+                    // WAVE_FORMAT_EXTENSIBLE (0xFFFE)：真实格式在 SubFormat GUID 的前两字节。
+                    // 很多编辑器的 24/32bit 多声道 WAV 走这种写法，不认会整条报错。
+                    if format == 0xFFFE && body.len() >= 26 {
+                        format = u16::from_le_bytes(body[24..26].try_into().unwrap());
+                    }
                     fmt = Some((format, channels, rate, bits));
                 }
                 b"data" => data = Some(body),
@@ -264,6 +269,37 @@ mod tests {
         for (a, b) in wav.samples.iter().zip(back.samples.iter()) {
             assert!((a - b).abs() < 1.0 / 32767.0 * 2.0, "{a} vs {b}");
         }
+    }
+
+    #[test]
+    fn reads_wave_format_extensible() {
+        // WAVE_FORMAT_EXTENSIBLE (0xFFFE)：真实格式在 SubFormat GUID 前两字节
+        let data: Vec<u8> = vec![0x00, 0x40, 0x00, 0xC0];
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&48_000u32.to_le_bytes());
+        fmt.extend_from_slice(&(96_000u32).to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        fmt.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        fmt.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+        fmt.extend_from_slice(&4u32.to_le_bytes()); // channel mask
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // SubFormat = PCM
+        fmt.extend_from_slice(&[0u8; 14]);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"RIFF");
+        body.extend_from_slice(&(4u32 + 8 + fmt.len() as u32 + 8 + data.len() as u32).to_le_bytes());
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        body.extend_from_slice(&fmt);
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&data);
+        let wav = Wav::parse(&body).expect("EXTENSIBLE 应可解码");
+        assert_eq!(wav.sample_rate, 48_000);
+        assert_eq!(wav.samples.len(), 2);
     }
 
     #[test]

@@ -27,7 +27,7 @@ impl Default for ResampleParams {
 }
 
 const MIN_F0: f32 = 70.0;
-const MAX_F0: f32 = 1_000.0;
+const MAX_F0: f32 = 2_000.0;
 const FRAME_SECONDS: f32 = 0.04;
 const HOP_SECONDS: f32 = 0.01;
 /// 相关系数低于该值视为清音/静音，用固定 5ms 周期。
@@ -84,7 +84,6 @@ pub fn wsola_time_stretch(input: &[f32], ratio: f32, sr: u32) -> Vec<f32> {
 
     let frame = ((sr as f32 * 0.03) as usize).min(input.len()).max(64);
     let hop_out = (frame / 2).max(1);
-    let hop_in = ((hop_out as f64 / ratio as f64).round() as usize).max(1);
     let search = ((sr as f32 * 0.005) as usize).max(8);
     let sim = (frame / 2).max(16);
 

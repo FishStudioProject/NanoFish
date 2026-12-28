@@ -500,7 +500,8 @@ fn expand_cvvc(
     let Some(vb) = voicebank else {
         return project.notes.clone();
     };
-    if vb.kind != BankKind::Cvvc {
+    // 音源是 CVVC，或 presamp [PRIORITY] 指定了「这些辅音优先用 CVVC」时都做切分
+    if vb.kind != BankKind::Cvvc && vb.presamp_priority.is_empty() {
         return project.notes.clone();
     }
 
@@ -514,8 +515,16 @@ fn expand_cvvc(
             continue;
         }
         let lyric = note.lyric.trim();
-        let prev_vowel = prev_lyric.as_deref().and_then(vowel_of);
-        if let (Some(pv), Some(cons)) = (prev_vowel, consonant_of(lyric)) {
+        let prev_vowel = prev_lyric.as_deref().and_then(|p| vb.vowel_of_lyric(p));
+        let cons = vb.consonant_of_lyric(lyric);
+        // 非 CVVC 音源只在 [PRIORITY] 列出的辅音上做 CVVC 切分
+        let allowed = vb.kind == BankKind::Cvvc
+            || cons
+                .as_ref()
+                .map(|c| vb.presamp_priority.iter().any(|p| p == c))
+                .unwrap_or(false);
+        if allowed {
+        if let (Some(pv), Some(cons)) = (prev_vowel, cons) {
             let vc_alias = format!("{pv} {cons}");
             if vb.find(&vc_alias).is_some() {
                 let bpm = tempo_map.bpm_at(note.start_tick).max(1.0);
@@ -546,6 +555,7 @@ fn expand_cvvc(
                     continue;
                 }
             }
+        }
         }
         out.push(note.clone());
         prev_lyric = Some(lyric.to_string());

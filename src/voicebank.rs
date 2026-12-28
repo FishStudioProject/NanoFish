@@ -61,6 +61,12 @@ pub struct Voicebank {
     pub prefix_map: Vec<(i32, String, String)>,
     /// prefix.map 的 `_` 默认行
     pub prefix_default: Option<(String, String)>,
+    /// presamp [PRIORITY]：这些辅音优先用 CVVC（即使音源是 VCV）
+    pub presamp_priority: Vec<String>,
+    /// presamp [VOWEL]：元音字母 → 假名列表
+    pub presamp_vowels: Vec<(String, Vec<String>)>,
+    /// presamp [CONSONANT]：辅音 → 假名列表
+    pub presamp_consonants: Vec<(String, Vec<String>)>,
     pub dir: PathBuf,
     pub oto_path: PathBuf,
     pub character: CharacterInfo,
@@ -85,6 +91,44 @@ impl Voicebank {
         let kind = detect_kind(&bank);
         let replacements = load_presamp_replace(&dir).unwrap_or_default();
         let (prefix_map, prefix_default) = load_prefix_map(&dir);
+        let sections = load_presamp_sections(&dir);
+        let section_lines = |name: &str| -> Vec<String> {
+            sections
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, l)| l.clone())
+                .unwrap_or_default()
+        };
+        let presamp_priority: Vec<String> = section_lines("PRIORITY")
+            .iter()
+            .flat_map(|l| l.split(',').map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut presamp_vowels = Vec::new();
+        for line in section_lines("VOWEL") {
+            let parts: Vec<&str> = line.split('=').collect();
+            if parts.len() >= 3 {
+                let mut list: Vec<String> = parts[2]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                list.push(parts[1].trim().to_string());
+                presamp_vowels.push((parts[0].trim().to_string(), list));
+            }
+        }
+        let mut presamp_consonants = Vec::new();
+        for line in section_lines("CONSONANT") {
+            let parts: Vec<&str> = line.split('=').collect();
+            if parts.len() >= 2 {
+                let list: Vec<String> = parts[1]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                presamp_consonants.push((parts[0].trim().to_string(), list));
+            }
+        }
 
         Ok(Self {
             dir,
@@ -94,6 +138,9 @@ impl Voicebank {
             replacements,
             prefix_map,
             prefix_default,
+            presamp_priority,
+            presamp_vowels,
+            presamp_consonants,
             encoding: bank.encoding,
             bank,
         })
@@ -153,6 +200,28 @@ impl Voicebank {
         self.prefix_default
             .as_ref()
             .map(|(pre, suf)| (pre.as_str(), suf.as_str()))
+    }
+
+    /// 元音：优先 presamp `[VOWEL]` 的自定义表，退回内置假名表。
+    pub fn vowel_of_lyric(&self, lyric: &str) -> Option<String> {
+        let trimmed = lyric.trim();
+        for (vowel, list) in &self.presamp_vowels {
+            if list.iter().any(|k| trimmed.ends_with(k.as_str())) {
+                return Some(vowel.clone());
+            }
+        }
+        vowel_of(trimmed)
+    }
+
+    /// 辅音：优先 presamp `[CONSONANT]` 的自定义表，退回内置提取。
+    pub fn consonant_of_lyric(&self, lyric: &str) -> Option<String> {
+        let trimmed = lyric.trim();
+        for (cons, list) in &self.presamp_consonants {
+            if list.iter().any(|k| k == trimmed) {
+                return Some(cons.clone());
+            }
+        }
+        consonant_of(trimmed)
     }
 
     /// 读 `.frq` 的平均频率（Hz）。UTAU 用周波数表存采样基准音高，比现算快也准。
@@ -460,6 +529,27 @@ fn kana_variant(s: &str) -> Option<String> {
     }
 }
 
+/// 读 presamp.ini 的全部段：`[(段名, 行列表)]`。
+fn load_presamp_sections(dir: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let Ok(bytes) = std::fs::read(dir.join("presamp.ini")) else {
+        return Vec::new();
+    };
+    let text = crate::text::decode(&bytes).text;
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            out.push((line[1..line.len() - 1].trim().to_string(), Vec::new()));
+        } else if let Some(last) = out.last_mut() {
+            last.1.push(line.to_string());
+        }
+    }
+    out
+}
+
 /// 读 `prefix.map`：UTAU 用制表符分三列（音名 / 前 / 后），也兼容逗号分隔。
 fn load_prefix_map(dir: &std::path::Path) -> (Vec<(i32, String, String)>, Option<(String, String)>) {
     let mut out = Vec::new();
@@ -673,6 +763,23 @@ mod tests {
         let vb = Voicebank::open(&dir).unwrap();
         assert_eq!(vb.resolve(None, "歌(うた)").as_deref(), Some("- a"));
         assert_eq!(vb.resolve(Some("歌(うた)"), "君(きみ)").as_deref(), Some("a きみ"));
+    }
+
+    #[test]
+    fn presamp_sections_are_loaded() {
+        let dir = std::env::temp_dir().join("nanofish-vb-presamp-sections");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oto.ini"), "a.wav=あ,0,0,0,0,0\n").unwrap();
+        std::fs::write(
+            dir.join("presamp.ini"),
+            "[PRIORITY]\nk,ky\n[VOWEL]\na=あ=ぁ,あ,か=100\n[CONSONANT]\nk=k,か,き=1\n",
+        )
+        .unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert!(vb.presamp_priority.contains(&"k".to_string()));
+        assert_eq!(vb.vowel_of_lyric("か").as_deref(), Some("a"));
+        assert_eq!(vb.consonant_of_lyric("か").as_deref(), Some("k"));
     }
 
     #[test]

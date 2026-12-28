@@ -218,7 +218,7 @@ where
         let lyric = lyric.as_str();
         // 有音源时先过音素器（VCV/CVVC 会组合前一元音），否则退回精确匹配
         let resolved = match voicebank {
-            Some(vb) => vb.resolve(prev_lyric.as_deref(), lyric),
+            Some(vb) => vb.resolve_pitched(prev_lyric.as_deref(), lyric, note.note_num),
             None => Some(lyric.to_string()),
         };
         let mut entry = resolved.as_deref().and_then(|alias| {
@@ -521,7 +521,9 @@ fn expand_cvvc(
                 let bpm = tempo_map.bpm_at(note.start_tick).max(1.0);
                 let ms_per_tick = 60_000.0 / (bpm * 480.0);
                 let note_ms = note.length_ticks as f32 * ms_per_tick;
-                let cv_entry = vb.resolve(prev_lyric.as_deref(), lyric).and_then(|a| vb.find(&a));
+                let cv_entry = vb
+                    .resolve_pitched(prev_lyric.as_deref(), lyric, note.note_num)
+                    .and_then(|a| vb.find(&a));
                 let pre = cv_entry.map(|e| e.preutterance_ms).unwrap_or(30.0);
                 let vc_ms = pre.clamp(10.0, (note_ms * 0.35).max(10.0));
                 let vc_ticks = (vc_ms / ms_per_tick).round().max(1.0) as u64;
@@ -769,7 +771,7 @@ where
             continue;
         }
         let resolved = match voicebank {
-            Some(vb) => vb.resolve(prev.as_deref(), &lyric),
+            Some(vb) => vb.resolve_pitched(prev.as_deref(), &lyric, note.note_num),
             None => Some(lyric.clone()),
         };
         let mut entry = resolved.as_deref().and_then(|alias| {
@@ -783,6 +785,14 @@ where
 
         let Some(entry) = entry else { continue };
         if seen.len() >= MAX_SAMPLES || !seen.insert(entry.wav.clone()) {
+            continue;
+        }
+        // 优先用音源自带的 .frq 周波数表（平均频率），比现算基频快也更准
+        if let Some(freq) = voicebank.and_then(|vb| vb.frq_base_freq(&entry.wav)) {
+            let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+            if midi.is_finite() {
+                *votes.entry(midi.round() as i32).or_insert(0) += 1;
+            }
             continue;
         }
         let sample = match cache.get(&entry.wav) {

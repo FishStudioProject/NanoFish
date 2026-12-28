@@ -57,6 +57,10 @@ impl Default for CharacterInfo {
 pub struct Voicebank {
     /// presamp.ini 的 [REPLACE] 替换表（罗马音 → 假名等）
     pub replacements: Vec<(String, String)>,
+    /// prefix.map：音名（MIDI）→ (前, 后)，按音高挑音区采样
+    pub prefix_map: Vec<(i32, String, String)>,
+    /// prefix.map 的 `_` 默认行
+    pub prefix_default: Option<(String, String)>,
     pub dir: PathBuf,
     pub oto_path: PathBuf,
     pub character: CharacterInfo,
@@ -80,6 +84,7 @@ impl Voicebank {
         let character = load_character(&dir.join("character.txt"));
         let kind = detect_kind(&bank);
         let replacements = load_presamp_replace(&dir).unwrap_or_default();
+        let (prefix_map, prefix_default) = load_prefix_map(&dir);
 
         Ok(Self {
             dir,
@@ -87,6 +92,8 @@ impl Voicebank {
             character,
             kind,
             replacements,
+            prefix_map,
+            prefix_default,
             encoding: bank.encoding,
             bank,
         })
@@ -111,6 +118,46 @@ impl Voicebank {
         candidates
             .into_iter()
             .find(|alias| self.bank.find(alias).is_some())
+    }
+
+    /// 带音高的别名解析：先按 prefix.map 给歌词加前后缀试一次，找不到再退回原歌词。
+    ///
+    /// UTAU 的顺序：歌词 → prefix.map 变换 → 找别名 → 找不到再试原歌词（保证不丢音）。
+    pub fn resolve_pitched(&self, prev_lyric: Option<&str>, lyric: &str, note_num: i32) -> Option<String> {
+        if let Some((pre, suf)) = self.prefix_for(note_num) {
+            if !pre.is_empty() || !suf.is_empty() {
+                let mapped = format!("{pre}{lyric}{suf}");
+                if let Some(alias) = self.resolve(prev_lyric, &mapped) {
+                    return Some(alias);
+                }
+            }
+        }
+        self.resolve(prev_lyric, lyric)
+    }
+
+    /// 某个音高该用的 (前, 后) 前后缀：先精确音名，再最近音名，最后默认行。
+    pub fn prefix_for(&self, note_num: i32) -> Option<(&str, &str)> {
+        if self.prefix_map.is_empty() && self.prefix_default.is_none() {
+            return None;
+        }
+        if let Some((_, pre, suf)) = self.prefix_map.iter().find(|(m, _, _)| *m == note_num) {
+            return Some((pre.as_str(), suf.as_str()));
+        }
+        if let Some((_, pre, suf)) = self
+            .prefix_map
+            .iter()
+            .min_by_key(|(m, _, _)| (*m - note_num).abs())
+        {
+            return Some((pre.as_str(), suf.as_str()));
+        }
+        self.prefix_default
+            .as_ref()
+            .map(|(pre, suf)| (pre.as_str(), suf.as_str()))
+    }
+
+    /// 读 `.frq` 的平均频率（Hz）。UTAU 用周波数表存采样基准音高，比现算快也准。
+    pub fn frq_base_freq(&self, wav: &str) -> Option<f32> {
+        frq_base_freq(&self.dir.join(wav))
     }
 
     /// 按优先级列出候选别名（供 UI 展示"为什么选这个"）。
@@ -413,6 +460,82 @@ fn kana_variant(s: &str) -> Option<String> {
     }
 }
 
+/// 读 `prefix.map`：UTAU 用制表符分三列（音名 / 前 / 后），也兼容逗号分隔。
+fn load_prefix_map(dir: &std::path::Path) -> (Vec<(i32, String, String)>, Option<(String, String)>) {
+    let mut out = Vec::new();
+    let mut default = None;
+    let Ok(bytes) = std::fs::read(dir.join("prefix.map")) else {
+        return (out, default);
+    };
+    let text = crate::text::decode(&bytes).text;
+    for line in text.lines() {
+        // 只去掉行尾换行：空的前/后列是合法的，不能整体 trim（会把制表符吃掉）
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() || line.trim_start().starts_with(';') || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = if line.contains('\t') {
+            line.split('\t').collect()
+        } else {
+            line.split(',').collect()
+        };
+        if parts.len() < 3 {
+            continue;
+        }
+        let (key, pre, suf) = (parts[0].trim(), parts[1].trim(), parts[2].trim());
+        if key == "_" || key.is_empty() {
+            default = Some((pre.to_string(), suf.to_string()));
+            continue;
+        }
+        if let Some(midi) = note_name_to_midi(key) {
+            out.push((midi, pre.to_string(), suf.to_string()));
+        }
+    }
+    (out, default)
+}
+
+/// `C4` / `A#3` / `Bb3` → MIDI（C4 = 60，UTAU 的音名习惯）。
+pub fn note_name_to_midi(name: &str) -> Option<i32> {
+    let name = name.trim();
+    let mut chars = name.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let base = match letter {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest: String = chars.collect();
+    let (acc, octave) = if let Some(r) = rest.strip_prefix('#') {
+        (1, r)
+    } else if let Some(r) = rest.strip_prefix('b') {
+        (-1, r)
+    } else {
+        (0, rest.as_str())
+    };
+    let octave: i32 = octave.trim().parse().ok()?;
+    Some((octave + 1) * 12 + base + acc)
+}
+
+/// 读 `.frq` 周波数表的平均频率：`FREQ` + f32 平均频率 + u32 帧数 + i16 帧。
+pub fn frq_base_freq(wav: &std::path::Path) -> Option<f32> {
+    let path = wav.with_extension("frq");
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 12 || &bytes[0..4] != b"FREQ" {
+        return None;
+    }
+    let freq = f32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if freq.is_finite() && freq > 0.0 {
+        Some(freq)
+    } else {
+        None
+    }
+}
+
 /// 读 `presamp.ini` 的 `[REPLACE]` 段（`ra,ら` 形式）。
 fn load_presamp_replace(dir: &std::path::Path) -> Option<Vec<(String, String)>> {
     // 日文音源的 presamp.ini 通常是 Shift-JIS，必须和 oto.ini/ust 一样走解码器
@@ -550,6 +673,35 @@ mod tests {
         let vb = Voicebank::open(&dir).unwrap();
         assert_eq!(vb.resolve(None, "歌(うた)").as_deref(), Some("- a"));
         assert_eq!(vb.resolve(Some("歌(うた)"), "君(きみ)").as_deref(), Some("a きみ"));
+    }
+
+    #[test]
+    fn prefix_map_picks_pitch_alias() {
+        let dir = std::env::temp_dir().join("nanofish-vb-prefixmap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oto.ini"), "a.wav=あ,0,0,0,0,0\nb.wav=あ↑,0,0,0,0,0\n").unwrap();
+        // UTAU 用制表符分三列：音名 / 前 / 后
+        std::fs::write(dir.join("prefix.map"), "C4\t\t↑\nA3\t\t\n").unwrap();
+        let vb = Voicebank::open(&dir).unwrap();
+        assert_eq!(vb.resolve_pitched(None, "あ", 60).as_deref(), Some("あ↑"));
+        assert_eq!(vb.resolve_pitched(None, "あ", 57).as_deref(), Some("あ"));
+    }
+
+    #[test]
+    fn note_names_and_frq_base_freq() {
+        assert_eq!(note_name_to_midi("C4"), Some(60));
+        assert_eq!(note_name_to_midi("A#3"), Some(58));
+        assert_eq!(note_name_to_midi("Bb3"), Some(58));
+        let dir = std::env::temp_dir().join("nanofish-vb-frq");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"FREQ");
+        bytes.extend_from_slice(&311.0f32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(dir.join("a.frq"), &bytes).unwrap();
+        assert_eq!(frq_base_freq(&dir.join("a.wav")), Some(311.0));
     }
 
     #[test]

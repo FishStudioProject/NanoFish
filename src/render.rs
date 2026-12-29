@@ -493,6 +493,24 @@ where
         let insert_at = tempo_map.samples_at(note.start_tick, sr).round() as usize;
         let insert_at = insert_at.saturating_sub(lead);
 
+        // UTAU 的 Flags（如 `g-5H30Y0`）：H 低通、B 息声
+        if let Some(flags) = &note.flags {
+            let f = crate::ust::parse_flags(flags);
+            if let Some(h) = f.h {
+                if h > 0.0 {
+                    // H：低通，数值越大越闷（0..100 → 20kHz..~1kHz）
+                    let fc = (20_000.0 * 2f32.powf(-h / 25.0)).clamp(300.0, 20_000.0);
+                    low_pass(&mut rendered, sr, fc);
+                }
+            }
+            if let Some(bre) = f.bre {
+                let amount = ((bre - 50.0) / 100.0).clamp(0.0, 1.0);
+                if amount > 0.0 {
+                    add_breath_noise(&mut rendered, amount);
+                }
+            }
+        }
+
         // 音量 = Intensity（UTAU 里 100 为原值，可到 200）；Velocity 只算子音速度
         let intensity = note.intensity.map(|v| (v as f32 / 100.0).clamp(0.3, 2.0)).unwrap_or(1.0);
         let gain = intensity;
@@ -669,6 +687,31 @@ fn apply_envelope(buf: &mut [f32], env: &crate::ust::Envelope, sample_rate: u32)
             g
         };
         *sample *= gain;
+    }
+}
+
+/// 一阶低通（Flags `H`）：截止频率以下保留，以上按 6dB/oct 衰减。
+fn low_pass(buf: &mut [f32], sr: u32, cutoff_hz: f32) {
+    let a = 1.0 - (-2.0 * std::f32::consts::PI * cutoff_hz / sr.max(1) as f32).exp();
+    let mut y = 0.0f32;
+    for s in buf.iter_mut() {
+        y += a * (*s - y);
+        *s = y;
+    }
+}
+
+/// 叠一点高通白噪声模拟「息声」（Flags `B`），幅度跟随原信号包络。
+fn add_breath_noise(buf: &mut [f32], amount: f32) {
+    let mut seed = 0x1234_5678u32;
+    let mut prev_noise = 0.0f32;
+    let mut env = 0.0f32;
+    for s in buf.iter_mut() {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = ((seed >> 8) as f32 / 8_388_608.0) - 1.0;
+        let hp = noise - prev_noise;
+        prev_noise = noise;
+        env += 0.01 * (s.abs() - env);
+        *s += hp * amount * 0.3 * env.max(0.02);
     }
 }
 
@@ -1180,6 +1223,18 @@ Envelope=0,5,35,0,100,100,0
         });
         assert_eq!(out.rendered_notes, 1);
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn flags_h_low_passes() {
+        // H=100 应把 6kHz 的高音明显压掉
+        let mut buf: Vec<f32> = (0..4800)
+            .map(|i| (std::f32::consts::TAU * 6_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let before: f32 = buf.iter().map(|x| x * x).sum::<f32>() / buf.len() as f32;
+        low_pass(&mut buf, 48_000, 20_000.0 * 2f32.powf(-100.0 / 25.0));
+        let after: f32 = buf.iter().map(|x| x * x).sum::<f32>() / buf.len() as f32;
+        assert!(after < before * 0.5, "H 低通应衰减高频: {before} → {after}");
     }
 
     #[test]

@@ -210,6 +210,57 @@ pub struct Vibrato {
     pub drift: f32,
 }
 
+/// UTAU 的 Flags（如 `g-5H30Y0`）：字母 + 数值，按出现顺序解析。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NoteFlags {
+    /// g：共振峰（正 = 更粗/更男声，负 = 更细）
+    pub g: Option<f32>,
+    /// H：低通（0..100，越大越闷）
+    pub h: Option<f32>,
+    /// B：息声（0..100，默认 50）
+    pub bre: Option<f32>,
+    /// Y：母音部息声（默认 100）
+    pub y: Option<f32>,
+    /// N：不做共振峰调整
+    pub no_formant: bool,
+}
+
+/// 解析 `g-5H30Y0` 这类 Flags 字符串（未知字母也接受，只是不解释）。
+pub fn parse_flags(text: &str) -> NoteFlags {
+    let mut flags = NoteFlags::default();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if !c.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let start = i;
+        if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+            i += 1;
+        }
+        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+            i += 1;
+        }
+        let value: Option<f32> = if start == i {
+            None
+        } else {
+            chars[start..i].iter().collect::<String>().parse().ok()
+        };
+        match c {
+            'g' => flags.g = value,
+            'H' => flags.h = value,
+            'B' => flags.bre = value,
+            'Y' => flags.y = value,
+            'N' => flags.no_formant = true,
+            _ => {}
+        }
+    }
+    flags
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UstNote {
     /// 段标题里的序号，如 `[#0003]` → 3。
@@ -764,6 +815,17 @@ Envelope=0,5,35,0,100,100,0,%
 VBR=0,180,25,0,100,0,0
 [#TRACKEND]
 ";
+
+    #[test]
+    fn flags_parse_letters_and_numbers() {
+        let f = super::parse_flags("g-5H30Y0B75");
+        assert_eq!(f.g, Some(-5.0));
+        assert_eq!(f.h, Some(30.0));
+        assert_eq!(f.y, Some(0.0));
+        assert_eq!(f.bre, Some(75.0));
+        assert!(!f.no_formant);
+        assert!(super::parse_flags("N").no_formant);
+    }
 
     #[test]
     fn parses_settings_and_notes() {

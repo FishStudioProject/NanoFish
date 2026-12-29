@@ -234,6 +234,129 @@ pub fn time_stretch(input: &[f32], ratio: f32, sr: u32) -> Vec<f32> {
     out
 }
 
+/// 迭代式基 2 FFT（inverse=true 时做 IFFT 并归一化）。
+fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = 2.0 * std::f32::consts::PI / len as f32 * if inverse { 1.0 } else { -1.0 };
+        let (wr, wi) = (ang.cos(), ang.sin());
+        let mut i = 0usize;
+        while i < n {
+            let (mut cr, mut ci) = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let (ur, ui) = (re[i + k], im[i + k]);
+                let (xr, xi) = (re[i + k + len / 2], im[i + k + len / 2]);
+                let vr = xr * cr - xi * ci;
+                let vi = xr * ci + xi * cr;
+                re[i + k] = ur + vr;
+                im[i + k] = ui + vi;
+                re[i + k + len / 2] = ur - vr;
+                im[i + k + len / 2] = ui - vi;
+                let nr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = nr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        for i in 0..n {
+            re[i] /= n as f32;
+            im[i] /= n as f32;
+        }
+    }
+}
+
+fn smooth_bins(mag: &[f32], width: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; mag.len()];
+    let w = width.max(1) as f32;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let lo = i.saturating_sub(width / 2);
+        let hi = (i + width / 2 + 1).min(mag.len());
+        let sum: f32 = mag[lo..hi].iter().sum();
+        *slot = sum / w.min((hi - lo) as f32);
+    }
+    out
+}
+
+/// 共振峰位移（UTAU Flags `g`）：STFT 上把频谱包络按 `ratio` 缩放，音高不变。
+///
+/// ratio < 1 让共振峰下移（声音更粗、更男声），> 1 上移（更细、更童声）。
+pub fn formant_shift(input: &[f32], sr: u32, ratio: f32) -> Vec<f32> {
+    let ratio = ratio.clamp(0.5, 2.0);
+    if (ratio - 1.0).abs() < 1e-4 || input.is_empty() {
+        return input.to_vec();
+    }
+    let _ = sr;
+    let n = 1024usize;
+    let hop = n / 4;
+    let window: Vec<f32> = (0..n)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
+        .collect();
+    let total = input.len() + n;
+    let mut out = vec![0.0f32; total];
+    let mut norm = vec![0.0f32; total];
+    let mut pos = 0usize;
+    while pos + n <= input.len() {
+        let mut re = vec![0.0f32; n];
+        let mut im = vec![0.0f32; n];
+        for i in 0..n {
+            re[i] = input[pos + i] * window[i];
+        }
+        fft(&mut re, &mut im, false);
+        let mag: Vec<f32> = (0..n / 2).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt()).collect();
+        let env = smooth_bins(&mag, 8);
+        for k in 0..n / 2 {
+            // 目标包络：把原包络的峰按 ratio 搬到新位置（ratio<1 峰下移）
+            let src = (k as f32 / ratio).round() as usize;
+            let target = if src < env.len() {
+                env[src]
+            } else {
+                env[env.len() - 1]
+            };
+            let gain = if env[k] > 1e-6 {
+                (target / env[k]).clamp(0.05, 8.0)
+            } else {
+                1.0
+            };
+            re[k] *= gain;
+            im[k] *= gain;
+            if k > 0 {
+                re[n - k] *= gain;
+                im[n - k] *= gain;
+            }
+        }
+        fft(&mut re, &mut im, true);
+        for i in 0..n {
+            out[pos + i] += re[i] * window[i];
+            norm[pos + i] += window[i] * window[i];
+        }
+        pos += hop;
+    }
+    for (o, w) in out.iter_mut().zip(norm.iter()) {
+        if *w > 1e-6 {
+            *o /= *w;
+        }
+    }
+    out.truncate(input.len());
+    out
+}
+
 /// 线性插值重采样：`ratio = 2.0` 时长减半、音高翻倍。
 ///
 /// TODO(Phase 1.3)：降采样现在没有抗混叠滤波，后续换成窗口化 sinc。
@@ -786,8 +909,52 @@ mod tests {
 
     /// 高倍率拉伸的时间映射：每帧的相似度对齐会把落点挪到最近的基音周期上，
     /// 按 prev_in 累加会让拉伸比越走越偏，ratio=4 时尾部整段空掉（高音区掉音）。
+
     #[test]
-    fn wsola_keeps_ratio_and_tail_at_high_stretch() {
+    fn formant_shift_moves_spectral_centroid() {
+        // 200Hz 谐波，包络峰在 1000Hz 附近
+        let sr = 48_000u32;
+        let n = 24_000usize;
+        let mut input = vec![0.0f32; n];
+        for h in 1..=40 {
+            let f = 200.0 * h as f32;
+            let amp = (-((f - 1000.0) / 400.0).powi(2)).exp();
+            for (i, s) in input.iter_mut().enumerate() {
+                *s += amp * (std::f32::consts::TAU * f * i as f32 / sr as f32).sin();
+            }
+        }
+        let centroid = |x: &[f32]| -> f32 {
+            // 用 Goertzel 粗扫 200..4000Hz 的能量重心
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            for f in (200..=4000).step_by(100) {
+                let mut acc = 0.0f32;
+                for (i, v) in x.iter().enumerate() {
+                    acc += v * (std::f32::consts::TAU * f as f32 * i as f32 / sr as f32).sin();
+                }
+                let e = acc * acc / x.len() as f32;
+                num += e * f as f32;
+                den += e;
+            }
+            num / den.max(1e-9)
+        };
+        let before = centroid(&input);
+        let shifted = formant_shift(&input, sr, 0.8);
+        let after = centroid(&shifted);
+        assert!(
+            after < before - 50.0,
+            "共振峰应下移: before={before} after={after}"
+        );
+        // 音高（基频）不变：200Hz 分量仍应存在
+        let mut f0 = 0.0f32;
+        for (i, v) in shifted.iter().enumerate() {
+            f0 += v * (std::f32::consts::TAU * 200.0 * i as f32 / sr as f32).sin();
+        }
+        assert!(f0.abs() > 1.0, "基频分量不应消失");
+    }
+
+    #[test]
+    fn wsola_time_stretch_keeps_ratio_and_tail_at_high_stretch() {
         let sr = 48_000;
         let input = sine(300.0, sr, 0.5);
         for ratio in [2.0f32, 4.0, 6.0] {

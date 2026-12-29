@@ -503,6 +503,13 @@ where
                     low_pass(&mut rendered, sr, fc);
                 }
             }
+            if let Some(g) = f.g {
+                if g.abs() > 0.01 {
+                    // g+ = 更粗 / 更男声 → 共振峰下移；g- = 更细
+                    let ratio = 2f32.powf(-g / 100.0);
+                    rendered = dsp::formant_shift(&rendered, sr, ratio);
+                }
+            }
             if let Some(bre) = f.bre {
                 let amount = ((bre - 50.0) / 100.0).clamp(0.0, 1.0);
                 if amount > 0.0 {
